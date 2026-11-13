@@ -1,0 +1,1529 @@
+const ID = "shou-pf1-defense-changes-rb";
+const RB = "ckl-roll-bonuses";
+
+/*
+ * How it works
+ * ------------
+ * Bonus types (added from the Roll Bonuses picker on an item's Advanced tab) are applied passively,
+ * the same way Roll Bonuses' Armor Focus is: through PF1's `pf1AddDefaultChanges` hook, as real
+ * ItemChanges. So AC/CMD/saves show in the sheet tooltips with the item as their source, and typed
+ * bonuses follow PF1's normal stacking.
+ *
+ * DR / energy resistance / immunities / vulnerabilities are pushed as `rbxr.*` changes, which this
+ * module turns into real defenses itself (see "Defense plumbing" at the bottom). It does not need
+ * shou-pf1-defense-changes, and uses its own target names so both can be installed side by side.
+ *
+ * Gating: if the item has NO Roll Bonuses conditional targets, the bonuses are always on while the
+ * item is active (equipped / buff on / feat enabled). If it has conditional targets, they are checked
+ * with the item's any/all toggle, like other Roll Bonuses conditional bonuses.
+ *
+ * Conditions are evaluated during actor data preparation. "Self" conditions (your conditions, your
+ * boolean flags, your equipped gear) update whenever the actor changes. "Target" conditions use your
+ * current token targets, which do not trigger a data refresh, so avoid them for passive defenses.
+ */
+
+let rb = null; // Roll Bonuses API, set when Roll Bonuses is ready
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+const loc = (key) => game.i18n.localize(key);
+const flag = (item, key) => item.getFlag(RB, key);
+
+/** Conditional targets on this item, read from its boolean flags (works during data prep). */
+function conditionalTargetsOn(item) {
+  return (rb?.allConditionalTargetTypes ?? []).filter((t) => item.hasItemBooleanFlag?.(t.key));
+}
+
+/** No conditional targets: always on. Otherwise apply the item's any/all toggle. */
+function conditionsMet(item, actor) {
+  const targets = conditionalTargetsOn(item);
+  if (!targets.length) return true;
+  const mode = flag(item, "target-toggle") === "all" ? "every" : "some";
+  return targets[mode]((target) => {
+    try {
+      // Evaluate this one item directly, so it works even when the item is hidden from the
+      // actor's flags (Incoming items are hidden from their owner).
+      return (target._filterToApplicableSources(actor, [item]) ?? []).includes(item);
+    } catch (err) {
+      console.error(`${ID} | condition check failed on ${item.name}`, err);
+      return false;
+    }
+  });
+}
+
+function makeChange(item, { target, formula, type = "untyped" }) {
+  return new pf1.components.ItemChange(
+    {
+      _id: foundry.utils.randomID(16),
+      formula: `${formula}`,
+      type,
+      operator: "add",
+      priority: 0,
+      target,
+      flavor: item.name,
+    },
+    { parent: item }
+  );
+}
+
+let labelHelper; // Roll Bonuses' internal header helper, loaded lazily
+async function loadLabelHelper() {
+  try {
+    ({ showLabel: labelHelper } = await import(
+      foundry.utils.getRoute(`modules/${RB}/src/handlebars-handlers/bonus-inputs/show-label.mjs`)
+    ));
+  } catch (err) {
+    labelHelper = null;
+    console.warn(`${ID} | Roll Bonuses header helper not found; inputs will show without a header`, err);
+  }
+}
+
+function header(bonus, item, html) {
+  labelHelper?.(
+    { item, journal: bonus.journal, label: bonus.label, tooltip: bonus.tooltip, parent: html },
+    { inputType: "bonus" }
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bonus type definitions
+// ---------------------------------------------------------------------------------------------
+
+const DEFENSE_TARGETS = [
+  "ac", "aac", "sac", "nac", "tac", "ffac", "cmd", "ffcmd",
+  "allSavingThrows", "fort", "ref", "will", "spellResist",
+];
+
+function defenseTargetChoices() {
+  const out = {};
+  for (const id of DEFENSE_TARGETS) {
+    const label = pf1.config.buffTargets[id]?.label;
+    if (label) out[id] = loc(label);
+  }
+  return out;
+}
+
+// ---- Live option lists (read from PF1's registries every time, so custom types are included) ----
+
+function damageTypeLabel(t) {
+  return loc(t.name ?? t.id);
+}
+
+/** All real damage types, including custom ones registered by the world or other modules. */
+function damageTypeChoices({ category, notCategory } = {}) {
+  const out = {};
+  for (const t of pf1.registry.damageTypes ?? []) {
+    if (t.isModifier || t.id === "untyped") continue;
+    if (category && t.category !== category) continue;
+    if (notCategory && t.category === notCategory) continue;
+    out[t.id] = damageTypeLabel(t);
+  }
+  return out;
+}
+
+function drChoices() {
+  const out = { none: "\u2013 (DR/-)" };
+  Object.assign(out, damageTypeChoices({ category: "physical" }));
+  for (const [id, key] of Object.entries(pf1.config.damageResistances ?? {})) out[id] = loc(key);
+  for (const m of pf1.registry.materials ?? []) {
+    if ((m.dr && !m.treatedAs) || m.id === "magic") out[m.id] = loc(m.shortName || m.name);
+  }
+  return out;
+}
+
+function conditionChoices() {
+  const out = {};
+  const registry = pf1.registry.conditions;
+  if (registry?.size || registry?.contents?.length) {
+    for (const c of registry) out[c.id] = loc(c.name ?? c.id);
+  } else {
+    for (const [id, key] of Object.entries(pf1.config.conditionTypes ?? {})) out[id] = loc(key);
+  }
+  return out;
+}
+
+// ---- Settings ----
+
+const SETTING_STACK = "stackResistances";
+const stackResistances = () => {
+  try {
+    return !!game.settings.get(ID, SETTING_STACK);
+  } catch {
+    return false;
+  }
+};
+
+const SETTING_VULN = "applyVulnerabilities";
+const SETTING_FOOTNOTE = "footnoteVulnerabilities";
+const SETTING_QUICK = "quickApplyDefenses";
+const quickApplyDefenses = () => {
+  try {
+    return !!game.settings.get(ID, SETTING_QUICK);
+  } catch {
+    return false;
+  }
+};
+const footnoteVulnerabilities = () => {
+  try {
+    return !!game.settings.get(ID, SETTING_FOOTNOTE);
+  } catch {
+    return false;
+  }
+};
+const applyVulnerabilities = () => {
+  try {
+    return !!game.settings.get(ID, SETTING_VULN);
+  } catch {
+    return false;
+  }
+};
+
+Hooks.once("init", () => {
+  game.settings.register(ID, SETTING_VULN, {
+    name: "Apply damage vulnerabilities",
+    hint: "PF1 only lists vulnerabilities in the apply-damage dialog. When on, they are applied: +50% for an actor's own vulnerabilities, or the percent set on Vulnerability / Resistance bonuses (negative = resistance), after immunity, DR and resistance.",
+    scope: "world",
+    config: true,
+    type: Boolean,
+    default: true,
+  });
+
+  game.settings.register(ID, SETTING_QUICK, {
+    name: "Apply defenses on plain-click damage",
+    hint: "A plain click on a damage button normally applies raw damage. When on, it runs PF1's full apply-damage calculation (immunity, DR, energy resistance, hardness, vulnerabilities) as shift-click would, without the dialog. Skipped automatically when PF1 Automate Damage is handling the click, so nothing is applied twice.",
+    scope: "world",
+    config: true,
+    type: Boolean,
+    default: true,
+  });
+
+  game.settings.register(ID, SETTING_FOOTNOTE, {
+    name: "Show vulnerabilities in attack footnotes",
+    hint: "Adds a footnote to attack cards listing each target's vulnerability / resistance percentages that this attack's damage types hit. Visible to everyone who can see the card.",
+    scope: "world",
+    config: true,
+    type: Boolean,
+    default: true,
+  });
+
+  game.settings.register(ID, SETTING_STACK, {
+    name: "Stack DR and energy resistance",
+    hint: "When on, DR and energy resistance from different sources add together. When off, only the highest value of each type applies (the core rule).",
+    scope: "world",
+    config: true,
+    type: Boolean,
+    default: false,
+    onChange: () => {
+      for (const actor of game.actors ?? []) actor.reset?.();
+      for (const token of canvas?.tokens?.placeables ?? []) if (!token.document.actorLink) token.actor?.reset?.();
+      for (const app of Object.values(ui.windows)) if (app.actor || app.document?.actor) app.render?.();
+    },
+  });
+});
+
+const BONUSES = [
+  {
+    sourceKey: "defense-bonus",
+    kind: "bonus",
+    label: "Defense Bonus",
+    tooltip: "Typed bonus to AC, CMD, saves or spell resistance.",
+    inputs: "formula+type+targets",
+    choices: defenseTargetChoices,
+    changes(item, key) {
+      const formula = flag(item, `${key}-formula`);
+      if (!formula) return [];
+      const type = flag(item, `${key}-type`) || "untyped";
+      return (flag(item, `${key}-chosen`) ?? []).map((target) => makeChange(item, { target, formula, type }));
+    },
+  },
+  {
+    sourceKey: "defense-dr",
+    kind: "dr",
+    label: "Damage Reduction",
+    tooltip: "One DR entry, bypassed by the chosen types: with Or, any one of them bypasses it; with And, the attack needs all of them. Overlapping identical DR keeps the highest unless stacking is enabled in settings.",
+    inputs: "formula+targets",
+    choices: drChoices,
+    changes: (item, key) => {
+      const formula = flag(item, `${key}-formula`);
+      const k = drKey(flag(item, `${key}-chosen`) ?? [], flag(item, `${key}-operator`));
+      if (!formula || !k) return [];
+      return [makeChange(item, { target: `${PREFIX}dr.${k}`, formula, type: resistType() })];
+    },
+  },
+  {
+    sourceKey: "defense-eres",
+    kind: "eres",
+    label: "Energy Resistance",
+    tooltip: "Resistance to the chosen energy types. Overlapping resistance keeps the highest unless stacking is enabled in settings.",
+    inputs: "formula+targets",
+    choices: () => damageTypeChoices({ notCategory: "physical" }),
+    changes: (item, key) => xrChanges(item, key, "eres", resistType()),
+  },
+  {
+    sourceKey: "defense-immunity",
+    kind: "di",
+    label: "Damage Immunity",
+    tooltip: "Immunity to the chosen damage types.",
+    inputs: "targets",
+    choices: () => damageTypeChoices(),
+    changes: (item, key) => xrChanges(item, key, "di", "untyped", "1"),
+  },
+  {
+    sourceKey: "defense-vulnerability",
+    kind: "dv",
+    label: "Damage Vulnerability / Resistance (%)",
+    tooltip: "Changes damage taken from the chosen types by a percentage, after immunity, DR and resistance. Positive = vulnerability (blank = 50), negative = resistance (e.g. -50 halves, -90 for 90% resist). Percentages for the same type add together; -100 or lower means no damage.",
+    inputs: "formula+targets",
+    amountLabel: "Percent (blank = 50)",
+    choices: () => damageTypeChoices(),
+    changes: (item, key) => xrChanges(item, key, "dv", "untyped", flag(item, `${key}-formula`) || "50"),
+  },
+
+  {
+    sourceKey: "defense-condition-immunity",
+    kind: "ci",
+    label: "Condition Immunity",
+    tooltip: "Immunity to the chosen conditions.",
+    inputs: "targets",
+    choices: conditionChoices,
+    changes: (item, key) => xrChanges(item, key, "ci", "untyped", "1"),
+  },
+];
+
+/** Enhancement-typed changes don't stack in PF1 (highest wins); untyped ones add together. */
+function resistType() {
+  return stackResistances() ? "untyped" : "enh";
+}
+
+// Combined DR is stored under one key: "<or|and>~typeA~typeB..." (single types stay plain ids).
+function drKey(chosen, operator) {
+  let ids = [...new Set(chosen ?? [])].filter(Boolean);
+  if (ids.length > 1) ids = ids.filter((id) => id !== "none"); // DR/- combined with types is meaningless
+  if (!ids.length) return null;
+  if (ids.length === 1) return ids[0];
+  ids.sort();
+  return `${operator === "and" ? "and" : "or"}~${ids.join("~")}`;
+}
+
+function parseDrKey(key) {
+  if (key === "none") return { types: [], operator: true };
+  const m = /^(or|and)~(.+)$/.exec(key);
+  if (!m) return { types: [key], operator: true };
+  return { types: m[2].split("~").filter(Boolean), operator: m[1] === "or" };
+}
+
+function resistTypeName(id) {
+  const t = pf1.registry.damageTypes?.get(id) ?? pf1.registry.materials?.get(id);
+  if (t) return loc(t.shortName || t.name);
+  const cfg = pf1.config.damageResistances?.[id];
+  return cfg ? loc(cfg) : id;
+}
+
+function resistLabel(entry, type) {
+  const names = entry.types.map(resistTypeName);
+  const joined = names.length ? names.join(entry.operator ? " or " : " and ") : "\u2013";
+  return type === "dr" ? `${entry.amount}/${joined}` : `${joined} ${entry.amount}`;
+}
+
+function xrChanges(item, key, kind, type, fixed) {
+  const formula = fixed ?? flag(item, `${key}-formula`);
+  if (!formula) return [];
+  return (flag(item, `${key}-chosen`) ?? []).map((id) => makeChange(item, { target: `${PREFIX}${kind}.${id}`, formula, type }));
+}
+
+function createBonusClass(def) {
+  return class extends rb.sources.BaseBonus {
+    static get sourceKey() { return def.sourceKey; }
+    static get label() { return def.label; }
+    static get tooltip() { return def.tooltip; }
+    static get journal() { return ""; }
+    static get isConditionalBonus() { return false; }
+    static get chosenKey() { return `${this.key}-chosen`; }
+    static get formulaKey() { return `${this.key}-formula`; }
+    static get typeKey() { return `${this.key}-type`; }
+
+    static getHints(source) {
+      const choices = def.choices();
+      const chosen = (flag(source, this.chosenKey) ?? []).map((id) => choices[id] ?? id);
+      if (!chosen.length) return [this.label];
+      const parts = [this.label];
+      if (def.inputs.includes("formula")) parts.push(`${flag(source, this.formulaKey) ?? ""}`);
+      if (def.inputs.includes("type")) {
+        const type = flag(source, this.typeKey);
+        if (type) parts.push(pf1.config.bonusTypes[type] ?? type);
+      }
+      const joiner = def.kind === "dr" ? (flag(source, `${this.key}-operator`) === "and" ? " and " : " or ") : ", ";
+      return [parts.filter(Boolean).join(" "), chosen.join(joiner)];
+    }
+
+    static async configure(item, { formula, type, chosen } = {}) {
+      await item.update({
+        system: { flags: { boolean: { [this.key]: true } } },
+        flags: {
+          [RB]: {
+            [this.chosenKey]: chosen ?? [],
+            ...(formula !== undefined ? { [this.formulaKey]: formula } : {}),
+            ...(type !== undefined ? { [this.typeKey]: type } : {}),
+          },
+        },
+      });
+    }
+
+    static showInputOnItemSheet({ html, isEditable, item }) {
+      header(this, item, html);
+      const opts = { canEdit: isEditable, inputType: "bonus", isSubLabel: true };
+
+      if (def.inputs.includes("type")) {
+        rb.inputs.textInputAndKeyValueSelect(
+          {
+            item,
+            journal: this.journal,
+            label: "Formula / Type",
+            parent: html,
+            select: { choices: pf1.config.bonusTypes, key: this.typeKey },
+            text: { key: this.formulaKey },
+            tooltip: this.tooltip,
+          },
+          opts
+        );
+      } else if (def.inputs.includes("formula")) {
+        rb.inputs.textInput(
+          { item, journal: this.journal, key: this.formulaKey, label: def.amountLabel ?? "Amount", tooltip: this.tooltip, parent: html },
+          opts
+        );
+      }
+
+      rb.inputs.traitInput(
+        {
+          choices: def.choices(),
+          hasCustom: false,
+          item,
+          journal: this.journal,
+          key: this.chosenKey,
+          label: def.inputs.includes("type") ? "Applies To" : def.kind === "dr" ? "Bypassed By" : "Types",
+          parent: html,
+          tooltip: this.tooltip,
+        },
+        opts
+      );
+
+      if (def.kind === "dr" && (flag(item, this.chosenKey) ?? []).filter((id) => id !== "none").length > 1) {
+        rb.inputs.radioInput(
+          {
+            item,
+            journal: this.journal,
+            key: `${this.key}-operator`,
+            label: "Combine",
+            parent: html,
+            tooltip: "Or: any one of the types bypasses this DR (DR/cold iron or good). And: the attack needs all of them (DR/silver and evil).",
+            values: [
+              { id: "or", label: "Or" },
+              { id: "and", label: "And" },
+            ],
+          },
+          opts
+        );
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conditional target: Equipped Gear (self or targeted token)
+// ---------------------------------------------------------------------------------------------
+
+/** Category tags, prefixed so they never collide with base types. */
+function gearCategoryChoices() {
+  const out = {};
+  const { equipmentTypes, weaponTypes } = pf1.config;
+  out["cat:armor"] = `Any ${loc(equipmentTypes.armor._label)}`;
+  for (const [id, label] of Object.entries(equipmentTypes.armor)) if (id !== "_label") out[`cat:${id}`] = loc(label);
+  out["cat:shield"] = `Any ${loc(equipmentTypes.shield._label)}`;
+  for (const [id, label] of Object.entries(equipmentTypes.shield)) {
+    if (id !== "_label" && id !== "other") out[`cat:${id}`] = loc(label);
+  }
+  for (const id of ["simple", "martial", "exotic"]) {
+    if (weaponTypes[id]) out[`cat:${id}`] = `${loc(weaponTypes[id]._label)} Weapon`;
+  }
+  return out;
+}
+
+/** Everything an actor currently has equipped, as lowercase tags. */
+function gearTags(actor) {
+  const tags = new Set();
+  if (!actor) return tags;
+  const items = [...(actor.itemTypes?.equipment ?? []), ...(actor.itemTypes?.weapon ?? [])];
+  for (const item of items) {
+    if (!item.isActive) continue;
+    const sys = item.system;
+    if (item.type === "equipment") {
+      if (sys.subType === "armor" || sys.subType === "shield") tags.add(`cat:${sys.subType}`);
+      if (sys.equipmentSubtype) tags.add(`cat:${sys.equipmentSubtype}`.toLowerCase());
+    } else if (item.type === "weapon" && sys.subType) {
+      tags.add(`cat:${sys.subType}`);
+    }
+    for (const base of sys.baseTypes ?? []) if (base) tags.add(`${base}`.toLowerCase());
+  }
+  return tags;
+}
+
+function createEquippedGearTarget() {
+  const KEY_SUFFIX = { mode: "-target", anyAll: "-any-or-all" };
+
+  return class EquippedGearTarget extends rb.sources.BaseConditionalTarget {
+    static get sourceKey() { return "equipped-gear"; }
+    static get label() { return "Equipped Gear"; }
+    static get tooltip() {
+      return "True while you, or every token you currently target, has the chosen gear equipped. Categories match armor/shield/weapon proficiency types; anything else typed in matches item base types.";
+    }
+    static get journal() { return ""; }
+    static get modeKey() { return `${this.key}${KEY_SUFFIX.mode}`; }
+    static get anyAllKey() { return `${this.key}${KEY_SUFFIX.anyAll}`; }
+
+    static #chosen(source) {
+      return (flag(source, this.key) ?? []).filter(Boolean);
+    }
+    static #mode(source) {
+      return flag(source, this.modeKey) || "target";
+    }
+    static #names(source) {
+      const cats = gearCategoryChoices();
+      return this.#chosen(source).map((c) => cats[c] ?? c);
+    }
+
+    static fluentDescription(source) {
+      const who = this.#mode(source) === "self" ? "you have" : "your target has";
+      const join = flag(source, this.anyAllKey) === "all" ? " and " : " or ";
+      return `While ${who} ${this.#names(source).join(join)} equipped`;
+    }
+
+    static getHints(source) {
+      const names = this.#names(source);
+      if (!names.length) return;
+      return [`${this.#mode(source) === "self" ? "Self" : "Target"}: ${names.join(", ")}`];
+    }
+
+    static _filterToApplicableSources(actor, sources) {
+      return sources.filter((source) => {
+        const wanted = this.#chosen(source).map((c) => `${c}`.toLowerCase());
+        if (!wanted.length) return false;
+        const everyOrSome = flag(source, this.anyAllKey) === "all" ? "every" : "some";
+        const matches = (a) => {
+          const tags = gearTags(a);
+          return wanted[everyOrSome]((w) => tags.has(w));
+        };
+        if (this.#mode(source) === "self") return matches(actor);
+        const targets = rb.utils.currentTargetedActors?.() ?? [];
+        return targets.length > 0 && targets.every(matches);
+      });
+    }
+
+    static async configure(item, gear, mode = "target") {
+      await item.update({
+        system: { flags: { boolean: { [this.key]: true } } },
+        flags: { [RB]: { [this.key]: Array.isArray(gear) ? gear : [gear], [this.modeKey]: mode } },
+      });
+    }
+
+    static showInputOnItemSheet({ html, isEditable, item }) {
+      // Offer categories plus the base types this actor owns; anything else can be typed as custom.
+      const choices = { ...gearCategoryChoices() };
+      const owned = [...(item.actor?.itemTypes?.equipment ?? []), ...(item.actor?.itemTypes?.weapon ?? [])];
+      for (const i of owned) for (const b of i.system.baseTypes ?? []) if (b) choices[b] = b;
+      for (const c of this.#chosen(item)) choices[c] ??= c;
+
+      rb.inputs.traitInput(
+        {
+          choices,
+          hasCustom: true,
+          item,
+          journal: this.journal,
+          key: this.key,
+          label: this.label,
+          parent: html,
+          tooltip: this.tooltip,
+        },
+        { canEdit: isEditable, inputType: "target" }
+      );
+
+      rb.inputs.radioInput(
+        {
+          item,
+          journal: this.journal,
+          key: this.modeKey,
+          label: "Check",
+          parent: html,
+          tooltip: this.tooltip,
+          values: [
+            { id: "target", label: "Targeted token" },
+            { id: "self", label: "Self" },
+          ],
+        },
+        { canEdit: isEditable, inputType: "target", isSubLabel: true }
+      );
+
+      if (this.#chosen(item).length > 1) {
+        rb.inputs.radioInput(
+          {
+            item,
+            journal: this.journal,
+            key: this.anyAllKey,
+            label: "Match",
+            parent: html,
+            values: [
+              { id: "any", label: "Any" },
+              { id: "all", label: "All" },
+            ],
+          },
+          { canEdit: isEditable, inputType: "target", isSubLabel: true }
+        );
+      }
+    }
+  };
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Incoming (the "flip"): a Roll Bonuses TARGET. Put it on an item together with any Roll Bonuses
+// bonuses; those bonuses then apply to attacks made AGAINST the item's owner, never to the owner.
+//
+// The item's other targets describe the incoming attack, combined with the item's any/all toggle:
+//   - ordinary targets (weapon type, action type, spell school...) are checked against the
+//     attacker's action: "anyone attacking me with a sword";
+//   - conditional targets: "Self" = the attacker, "Target" = the attacked token(s) (you).
+//   No other targets: every incoming attack.
+//
+// How: while someone uses an item, the targeted tokens' Incoming items are temporarily added to the
+// attacker's item flags (bonus keys only), where Roll Bonuses looks for bonus sources. Every Roll
+// Bonuses bonus type then works unchanged. Cost: a flag lookup per targeted token per item use.
+//
+// Formulas: @attacker.* and @defender.* (the item's owner) are available in Roll Bonuses formulas
+// on Incoming items, and in PF1-evaluated formulas when there is exactly one target.
+// ---------------------------------------------------------------------------------------------
+
+/** attacker actor -> { items: ItemPF[], owners: Map<ItemPF, ActorPF>, savedTargets: Map } */
+const activeFlips = new Map();
+let IncomingTarget = null;
+
+const incomingKey = () => IncomingTarget?.key;
+const aoeKey = () => `${incomingKey()}-aoe`;
+const isIncomingItem = (item) => !!incomingKey() && !!item?.hasItemBooleanFlag?.(incomingKey());
+
+function rbKeySets() {
+  const ours = new Set(registered.map((r) => r.Bonus.key));
+  const bonusKeys = new Set([...(rb.allBonusTypesKeys ?? []), ...(rb.allSpecificBonusTypesKeys ?? [])]);
+  const targetKeys = new Set([...(rb.allTargetTypesKeys ?? []), ...(rb.allTargetOverrideTypesKeys ?? [])]);
+  return { ours, bonusKeys, targetKeys };
+}
+
+/** Keys an Incoming item is lent to the attacker under: its bonuses, plus the Incoming target. */
+function lentKeys(item) {
+  const { ours, bonusKeys } = rbKeySets();
+  const keys = Object.keys(item.system.flags?.boolean ?? {}).filter((k) => bonusKeys.has(k) && !ours.has(k));
+  keys.push(incomingKey());
+  return keys;
+}
+
+function injectFlags(attacker, flip) {
+  const flags = ((attacker.itemFlags ??= { boolean: {}, dictionary: {} }).boolean ??= {});
+  for (const item of flip.items) {
+    for (const key of lentKeys(item)) {
+      flags[key] ??= { sources: [] };
+      if (!flags[key].sources.includes(item)) flags[key].sources.push(item);
+    }
+  }
+}
+
+/** On the owner, hide Incoming items from every Roll Bonuses key except Incoming and our defenses. */
+function hideIncomingFromOwner(actor) {
+  const flags = actor.itemFlags?.boolean;
+  if (!flags || !incomingKey()) return;
+  const owned = flags[incomingKey()]?.sources ?? [];
+  if (!owned.length) return;
+  const { ours, bonusKeys, targetKeys } = rbKeySets();
+  for (const [key, entry] of Object.entries(flags)) {
+    if (key === incomingKey() || ours.has(key)) continue;
+    if (!bonusKeys.has(key) && !targetKeys.has(key)) continue; // leave PF1's own flags alone
+    entry.sources = entry.sources.filter((src) => !owned.includes(src));
+    if (!entry.sources.length) delete flags[key];
+  }
+}
+
+function recacheFormulas(flip, restore) {
+  const helper = rb?.utils?.FormulaCacheHelper;
+  if (!helper) return;
+  for (const item of flip.items) {
+    try {
+      item[RB] ??= {};
+      const rd = item.getRollData();
+      const extra = restore ? null : { attacker: flip.attackerData, defender: flip.ownerData.get(item) ?? {} };
+      helper.cacheFormulas(item, extra ? { ...rd, ...extra } : rd);
+    } catch (err) {
+      console.error(`${ID} | could not re-resolve formulas on ${item.name}`, err);
+    }
+  }
+}
+
+/** Does `source` (an Incoming item) apply to `doc`, an attacker's action/use/item? */
+function incomingApplies(source, attacker, doc, savedTargets) {
+  const targets = (savedTargets ?? []).filter((t) => t !== IncomingTarget && t.key !== incomingKey());
+  if (!targets.length) return true;
+  const mode = flag(source, "target-toggle") === "all" ? "every" : "some";
+  const docItem = doc instanceof pf1.documents.item.ItemPF ? doc : doc?.item;
+  return targets[mode]((t) => {
+    try {
+      if (t.isConditionalTarget) return (t._filterToApplicableSources(attacker, [source], doc) ?? []).includes(source);
+      if (!docItem) return false;
+      return (t._getSourcesFor(docItem, [source], doc) ?? []).includes(source);
+    } catch (err) {
+      console.error(`${ID} | target check failed on ${source.name}`, err);
+      return false;
+    }
+  });
+}
+
+function createIncomingTarget() {
+  return class IncomingTargetType extends rb.sources.BaseTarget {
+    static get sourceKey() { return "incoming"; }
+    static get label() { return "Incoming (attacks against me)"; }
+    static get tooltip() {
+      return "This item's Roll Bonuses bonuses apply to attacks made AGAINST this token, never to its own rolls. Other targets on this item describe the incoming attack (e.g. weapon type = attacker's weapon). In conditions, Self = the attacker and Target = this token. Formulas can use @attacker.* and @defender.*.";
+    }
+    static get journal() { return ""; }
+    static get isGenericTarget() { return true; }
+
+    static getHints(source) {
+      return [source && flag(source, `${this.key}-aoe`) ? "Attacks against this token, including AoE" : "Attacks against this token (single target)"];
+    }
+
+    static _getSourcesFor(item, sources, doc) {
+      const flip = activeFlips.get(item.actor);
+      if (!flip) return [];
+      return sources.filter(
+        (source) => flip.items.includes(source) && incomingApplies(source, item.actor, doc, flip.savedTargets.get(source))
+      );
+    }
+
+    static async configure(item, { aoe = false } = {}) {
+      await item.update({
+        system: { flags: { boolean: { [this.key]: true } } },
+        flags: { [RB]: { [`${this.key}-aoe`]: !!aoe } },
+      });
+    }
+
+    static showInputOnItemSheet({ html, isEditable, item }) {
+      rb.inputs.showEnabledLabel(
+        { item, journal: this.journal, key: this.key, label: this.label, parent: html, tooltip: this.tooltip },
+        { canEdit: isEditable, inputType: "target" }
+      );
+      rb.inputs.checkboxInput(
+        {
+          item,
+          journal: this.journal,
+          key: `${this.key}-aoe`,
+          label: "Also affects multi-target / AoE",
+          parent: html,
+          tooltip:
+            "Off: only applies when this token is the attacker's only target. On: also applies when several tokens are targeted. PF1 makes one roll for all targets, so the bonus then affects that whole roll, for every target.",
+        },
+        { canEdit: isEditable, inputType: "target", isSubLabel: true }
+      );
+    }
+  };
+}
+
+function beginFlip(attacker) {
+  if (!IncomingTarget || !attacker || activeFlips.has(attacker)) return null;
+  const targets = [...(game.user?.targets ?? [])].map((t) => t.actor).filter((a) => a && a !== attacker);
+  if (!targets.length) return null;
+  const multi = targets.length > 1;
+
+  const items = [];
+  const owners = new Map();
+  for (const defender of targets) {
+    for (const item of defender.itemFlags?.boolean?.[incomingKey()]?.sources ?? []) {
+      if (multi && !flag(item, aoeKey())) continue;
+      if (items.includes(item)) continue;
+      items.push(item);
+      owners.set(item, defender);
+    }
+  }
+  if (!items.length) return null;
+
+  const flip = { items, owners, savedTargets: new Map(), ownerData: new Map(), multi };
+  try {
+    flip.attackerData = attacker.getRollData();
+    for (const owner of new Set(owners.values())) {
+      const data = owner.getRollData();
+      for (const [item, o] of owners) if (o === owner) flip.ownerData.set(item, data);
+    }
+  } catch (err) {
+    console.error(`${ID} | could not build attacker/defender roll data`, err);
+    flip.attackerData ??= {};
+  }
+
+  // Roll Bonuses sees only the Incoming target on these items for the duration; Incoming then
+  // evaluates the item's real targets itself (as filters on the attack), so the any/all toggle
+  // can never leak the item onto the wrong roll.
+  for (const item of items) {
+    const real = item[RB]?.targets ? [...item[RB].targets] : [];
+    flip.savedTargets.set(item, real);
+    if (item[RB]) item[RB].targets = [IncomingTarget];
+  }
+
+  activeFlips.set(attacker, flip);
+  injectFlags(attacker, flip);
+  recacheFormulas(flip, false);
+  return flip;
+}
+
+function endFlip(attacker, flip) {
+  activeFlips.delete(attacker);
+  for (const [item, real] of flip.savedTargets) if (item[RB]) item[RB].targets = real;
+  recacheFormulas(flip, true);
+  try {
+    attacker._prepareItemFlags?.(); // rebuild the attacker's real flags without the borrowed items
+  } catch (err) {
+    console.error(`${ID} | could not restore item flags on ${attacker.name}`, err);
+  }
+}
+
+Hooks.once("init", () => {
+  if (!globalThis.libWrapper) return;
+
+  // The whole lifetime of an item use: dialog, rolls and chat card.
+  libWrapper.register(
+    ID,
+    "pf1.documents.item.ItemPF.prototype.use",
+    async function (wrapped, ...args) {
+      const attacker = this.actor;
+      let flip = null;
+      try {
+        flip = beginFlip(attacker);
+      } catch (err) {
+        console.error(`${ID} | could not apply incoming bonuses`, err);
+      }
+      try {
+        return await wrapped(...args);
+      } finally {
+        if (flip) endFlip(attacker, flip);
+      }
+    },
+    "WRAPPER"
+  );
+
+  // Every flag rebuild: hide owners' Incoming items from them; re-lend borrowed items mid-use.
+  libWrapper.register(
+    ID,
+    "pf1.documents.actor.ActorPF.prototype._prepareItemFlags",
+    function (wrapped, ...args) {
+      const result = wrapped(...args);
+      try {
+        hideIncomingFromOwner(this);
+        const flip = activeFlips.get(this);
+        if (flip) injectFlags(this, flip);
+      } catch (err) {
+        console.error(`${ID} | incoming flag handling failed on ${this.name}`, err);
+      }
+      return result;
+    },
+    "WRAPPER"
+  );
+
+  // Name the borrowed items on the chat card so everyone sees why the roll changed.
+  libWrapper.register(
+    ID,
+    "pf1.actionUse.ActionUse.prototype.addFootnotes",
+    async function (wrapped, ...args) {
+      const result = await wrapped(...args);
+      try {
+        const vuln = vulnerabilityFootnotes(this);
+        if (vuln.length) {
+          this.shared.templateData.footnotes ??= [];
+          this.shared.templateData.footnotes.push(...vuln);
+        }
+      } catch (err) {
+        console.error(`${ID} | vulnerability footnotes failed`, err);
+      }
+      const flip = activeFlips.get(this.actor);
+      if (flip?.items.length) {
+        const byOwner = new Map();
+        for (const [item, owner] of flip.owners) {
+          if (!byOwner.has(owner)) byOwner.set(owner, []);
+          byOwner.get(owner).push(item.name);
+        }
+        this.shared.templateData.footnotes ??= [];
+        for (const [owner, names] of byOwner) {
+          this.shared.templateData.footnotes.push({ text: `Incoming from ${owner.name}: ${names.join(", ")}` });
+        }
+      }
+      return result;
+    },
+    "WRAPPER"
+  );
+});
+
+// @attacker / @defender for formulas PF1 evaluates during the attack.
+Hooks.on("pf1CreateActionUse", (actionUse) => {
+  const rd = actionUse.shared?.rollData;
+  if (!rd) return;
+  try {
+    const flip = activeFlips.get(actionUse.actor);
+    rd.attacker ??= flip?.attackerData ?? actionUse.actor?.getRollData() ?? {};
+    const targets = [...(game.user?.targets ?? [])];
+    if (targets.length === 1 && targets[0].actor) rd.defender ??= targets[0].actor.getRollData();
+  } catch {}
+});
+
+// ---------------------------------------------------------------------------------------------
+// Registration and passive application
+// ---------------------------------------------------------------------------------------------
+
+const registered = [];
+let didRegister = false;
+
+/**
+ * Register our bonus types and target with Roll Bonuses. Idempotent.
+ * Does not depend on shou-pf1-defense-changes having initialized yet (its API is only read lazily),
+ * because Roll Bonuses fires its ready hook during its own init, which may run before ours.
+ */
+function registerWithRollBonuses(api) {
+  if (didRegister || !api?.utils?.registerSource || !api?.sources?.BaseBonus) return;
+  didRegister = true;
+  rb = api;
+
+  for (const def of BONUSES) {
+    try {
+      const Bonus = createBonusClass(def);
+      rb.utils.registerSource(Bonus);
+      Bonus.init();
+      registered.push({ Bonus, def });
+    } catch (err) {
+      console.error(`${ID} | failed to register ${def.label}`, err);
+    }
+  }
+
+  try {
+    IncomingTarget = createIncomingTarget();
+    rb.utils.registerSource(IncomingTarget);
+    IncomingTarget.init();
+  } catch (err) {
+    IncomingTarget = null;
+    console.error(`${ID} | failed to register Incoming target`, err);
+  }
+
+  try {
+    const Gear = createEquippedGearTarget();
+    rb.utils.registerSource(Gear);
+    Gear.init();
+  } catch (err) {
+    console.error(`${ID} | failed to register Equipped Gear target`, err);
+  }
+
+  loadLabelHelper();
+  console.log(
+    `${ID} | registered with Roll Bonuses:`,
+    registered.map((r) => r.Bonus.key),
+    "+ target_incoming + target_equipped-gear"
+  );
+}
+
+// Normal path: Roll Bonuses announces itself during its init.
+Hooks.once(`${RB}.ready`, registerWithRollBonuses);
+
+// Fallbacks, in case Roll Bonuses was already ready before this listener existed.
+for (const hook of ["init", "setup", "ready"]) {
+  Hooks.once(hook, () => {
+    const mod = game.modules.get(RB);
+    registerWithRollBonuses(mod?.api ?? globalThis.RollBonuses);
+    if (hook === "ready" && !didRegister) {
+      ui.notifications.error(`${ID}: could not find the Roll Bonuses API. Is Roll Bonuses active?`);
+    }
+  });
+}
+
+Hooks.on("pf1AddDefaultChanges", (actor, tempChanges) => {
+  if (!rb || !registered.length) return;
+  const flags = actor.itemFlags?.boolean;
+  if (!flags) return;
+
+  for (const { Bonus, def } of registered) {
+    for (const item of flags[Bonus.key]?.sources ?? []) {
+      if (isIncomingItem(item)) continue; // applied per attack instead (see Incoming defenses)
+      if (!conditionsMet(item, actor)) continue;
+      try {
+        tempChanges.push(...def.changes(item, Bonus.key));
+      } catch (err) {
+        console.error(`${ID} | could not build ${def.label} changes for ${item.name}`, err);
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Defense plumbing (self-contained; does not depend on shou-pf1-defense-changes)
+//
+//  - Changes targeting "rbxr.<kind>.<id>" are mapped by pf1GetChangeFlat to
+//    system.<SCRATCH>.<kind>.<id>, so PF1's own change code totals them (formulas, bonus types,
+//    stacking). That scratch data is rebuilt on every data prep.
+//  - di / dv / ci: added to the prepared trait Sets after changes run. Prepared data is never saved.
+//  - dr / eres: the DR/ER editor reads prepared data and would save derived entries, so they are
+//    injected only while PF1 builds its resistance lists (sheet notes and the apply-damage dialog).
+// ---------------------------------------------------------------------------------------------
+
+const PREFIX = "rbxr.";
+const SCRATCH = "pf1rbxr";
+
+Hooks.on("pf1GetChangeFlat", (result, target) => {
+  if (typeof target === "string" && target.startsWith(PREFIX)) {
+    result.push(`system.${SCRATCH}.${target.slice(PREFIX.length)}`);
+  }
+});
+
+Hooks.on("pf1PrepareDerivedActorData", (actor) => {
+  const scratch = actor.system?.[SCRATCH];
+  if (!scratch) return;
+  for (const kind of ["di", "ci"]) {
+    const trait = actor.system.traits?.[kind];
+    if (!trait?.standard) continue;
+    for (const [id, amount] of Object.entries(scratch[kind] ?? {})) {
+      if (amount > 0) trait.standard.add(id);
+    }
+  }
+  // Percent vulnerabilities / resistances are listed as labels ("Slashing +1000%") in the custom
+  // list, NOT as standard ids: other damage modules (e.g. Automate Damage) treat standard ids as a
+  // flat x1.5. The percentages themselves are applied by this module when damage is applied.
+  const dv = actor.system.traits?.dv;
+  if (dv?.custom) {
+    for (const [id, pct] of Object.entries(scratch.dv ?? {})) {
+      if (pct) dv.custom.add(percentLabel(id, pct));
+    }
+  }
+});
+
+function percentLabel(id, pct) {
+  const name = loc(pf1.registry.damageTypes.get(id)?.name ?? id);
+  return `${name} ${pct > 0 ? "+" : ""}${pct}%`;
+}
+
+/** DR / ER entries in PF1's own format, from this module's scratch data. */
+/** DR / ER entries in PF1's own format ({ amount, operator, types }), from scratch data + extras. */
+function derivedResistances(actor, type, extraValues = null) {
+  const values = { ...(actor?.system?.[SCRATCH]?.[type] ?? {}) };
+  const stack = stackResistances();
+  for (const [k, amount] of Object.entries(extraValues ?? {})) {
+    if (!(amount > 0)) continue;
+    values[k] = stack ? (values[k] ?? 0) + amount : Math.max(values[k] ?? 0, amount);
+  }
+  return Object.entries(values)
+    .filter(([, amount]) => amount > 0)
+    .map(([k, amount]) => {
+      const { types, operator } = type === "dr" ? parseDrKey(k) : { types: k === "none" ? [] : [k], operator: true };
+      return { amount, operator, types };
+    });
+}
+
+/** Actors whose derived entries are currently written into traits (so nothing adds them twice). */
+const injectedActors = new Set();
+
+/**
+ * Run fn with derived entries temporarily appended to actor.system.traits[type].value.
+ * `post(result, entries, baseLength)` can fix up PF1's output for those entries.
+ */
+function withDerivedResistances(actor, type, fn, extraValues = null, post = null) {
+  if (injectedActors.has(actor)) return fn();
+  const entries = derivedResistances(actor, type, extraValues);
+  const res = actor?.system?.traits?.[type];
+  if (!entries.length || !res) return fn();
+  const original = res.value;
+  const base = Array.isArray(original) ? original : [];
+  res.value = [...base, ...entries];
+  try {
+    const result = fn();
+    try {
+      post?.(result, entries, base.length);
+    } catch (err) {
+      console.error(`${ID} | resistance post-processing failed`, err);
+    }
+    return result;
+  } finally {
+    res.value = original;
+  }
+}
+
+/**
+ * PF1 reads at most two types per DR entry. For entries with more, restore the full type list on
+ * the parsed result, rebuild its label and recompute whether it is active, exactly as PF1 does.
+ */
+function fixApplyDamageResistances(dialog, results, entries, type) {
+  if (!Array.isArray(results)) return;
+  const tail = results.slice(results.length - entries.length);
+  const instances = dialog.instances ?? [];
+  const allTypes = new Set(instances.flatMap((i) => [...(i.typeIds ?? i.types ?? [])]));
+  const common = new Set();
+  if (dialog.isMagic) common.add("magic");
+  for (const m of dialog.materials ?? []) common.add(m);
+  for (const t of common) allTypes.add(t);
+
+  entries.forEach((entry, i) => {
+    const res = tail[i];
+    if (!res || entry.types.length <= 2) return;
+    res.types = [...entry.types];
+    res.typeIds = new Set(entry.types);
+    res.label = resistLabel(entry, type);
+    for (const t of res.typeIds) dialog.resistanceIds?.add?.(t);
+    if (!res.isDR) return;
+    const ids = res.typeIds;
+    const iTypes = (inst) => new Set([...(inst.typeIds ?? inst.types ?? []), ...common]);
+    if (res.operator) {
+      res.active = ![...ids].some((t) => allTypes.has(t)) || instances.some((inst) => ![...ids].some((t) => iTypes(inst).has(t)));
+    } else {
+      res.active = ![...ids].every((t) => allTypes.has(t)) || !instances.every((inst) => ![...ids].some((t) => iTypes(inst).has(t)));
+    }
+    res.disabled = res.active
+      ? false
+      : [...ids].every((t) => common.has(t)) || instances.every((inst) => [...ids].some((t) => (inst.typeIds ?? new Set()).has(t)));
+  });
+}
+
+Hooks.once("init", () => {
+  if (!globalThis.libWrapper) {
+    Hooks.once("ready", () =>
+      ui.notifications.error(`${ID}: libWrapper is required for DR and energy resistance bonuses.`)
+    );
+    return;
+  }
+
+  libWrapper.register(
+    ID,
+    "pf1.documents.actor.ActorPF.prototype.parseResistances",
+    function (wrapped, type, ...rest) {
+      return withDerivedResistances(this, type, () => wrapped(type, ...rest), null, (result, entries, base) => {
+        // Sheet labels: PF1 keys value entries "1", "2", ... and only names two types.
+        entries.forEach((entry, i) => {
+          if (entry.types.length > 2 && result) result[`${base + i + 1}`] = resistLabel(entry, type);
+        });
+      });
+    },
+    "WRAPPER"
+  );
+
+  libWrapper.register(
+    ID,
+    "pf1.applications.ApplyDamage.prototype.getResistances",
+    function (wrapped, actor, type = "dr", ...rest) {
+      const incoming = incomingDefensesFor(this, actor);
+      return withDerivedResistances(actor, type, () => wrapped(actor, type, ...rest), incoming?.[type], (result, entries) =>
+        fixApplyDamageResistances(this, result, entries, type)
+      );
+    },
+    "WRAPPER"
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Incoming defenses: DR / resistance / immunity / vulnerability (and AC / CMD) on an Incoming item
+// apply only against attacks matching the item's other targets, e.g. "vulnerable to slashing from
+// swords". Damage defenses are checked in PF1's apply-damage dialog, which knows the attacking
+// action. AC / CMD bonuses become a penalty on a matching attacker's roll.
+// ---------------------------------------------------------------------------------------------
+
+function evalFormula(formula, rollData) {
+  if (formula == null || formula === "") return 0;
+  if (!isNaN(formula)) return Number(formula);
+  try {
+    return pf1.dice.RollPF.safeRollSync(`${formula}`, rollData, undefined, { suppressError: true }).total || 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** { dr: {id: n}, eres: {id: n}, di: Set, dv: {id: percent} } granted by `defender`'s Incoming items vs `action`. */
+function computeIncomingDefenses(defender, action) {
+  const out = { dr: {}, eres: {}, di: new Set(), dv: {} };
+  const attacker = action?.actor;
+  if (!attacker || !incomingKey() || attacker === defender) return out;
+  const items = defender.itemFlags?.boolean?.[incomingKey()]?.sources ?? [];
+  const stack = stackResistances();
+
+  for (const item of items) {
+    const kinds = registered.filter((r) => ["dr", "eres", "di", "dv"].includes(r.def.kind) && item.hasItemBooleanFlag(r.Bonus.key));
+    if (!kinds.length) continue;
+    if (!incomingApplies(item, attacker, action, item[RB]?.targets)) continue;
+
+    let rd;
+    for (const { Bonus, def } of kinds) {
+      const chosen = flag(item, `${Bonus.key}-chosen`) ?? [];
+      if (!chosen.length) continue;
+      if (def.kind === "di") {
+        for (const id of chosen) out.di.add(id);
+        continue;
+      }
+      rd ??= { ...item.getRollData(), attacker: attacker.getRollData(), defender: defender.getRollData() };
+      if (def.kind === "dv") {
+        const pct = evalFormula(flag(item, `${Bonus.key}-formula`) || "50", rd);
+        if (pct) for (const id of chosen) out.dv[id] = (out.dv[id] ?? 0) + pct;
+        continue;
+      }
+      const amount = evalFormula(flag(item, `${Bonus.key}-formula`), rd);
+      if (!(amount > 0)) continue;
+      const keys = def.kind === "dr" ? [drKey(chosen, flag(item, `${Bonus.key}-operator`))].filter(Boolean) : chosen;
+      for (const k of keys) {
+        const cur = out[def.kind][k] ?? 0;
+        out[def.kind][k] = stack ? cur + amount : Math.max(cur, amount);
+      }
+    }
+  }
+  return out;
+}
+
+/** Cached per apply-damage dialog and target. */
+const dialogCache = new WeakMap();
+function incomingDefensesFor(dialog, defender) {
+  const action = dialog?.options?.action ?? dialog?.extraOptions?.action;
+  if (!action || !defender) return null;
+  let perDialog = dialogCache.get(dialog);
+  if (!perDialog) dialogCache.set(dialog, (perDialog = new Map()));
+  if (!perDialog.has(defender)) {
+    try {
+      perDialog.set(defender, computeIncomingDefenses(defender, action));
+    } catch (err) {
+      console.error(`${ID} | incoming defenses failed for ${defender.name}`, err);
+      perDialog.set(defender, null);
+    }
+  }
+  return perDialog.get(defender);
+}
+
+/**
+ * Percent per damage type for a target: the actor's own PF1 vulnerabilities count +50%, this
+ * module's passive Vulnerability / Resistance bonuses and matching Incoming ones add their percent.
+ */
+function vulnerabilityPercents(dialog, actor, { excludeNative = false } = {}) {
+  const out = {};
+  if (!actor) return out;
+  if (!excludeNative) for (const id of actor._source?.system?.traits?.dv ?? []) out[id] = (out[id] ?? 0) + 50;
+  for (const [id, pct] of Object.entries(actor.system?.[SCRATCH]?.dv ?? {})) if (pct) out[id] = (out[id] ?? 0) + pct;
+  for (const [id, pct] of Object.entries(incomingDefensesFor(dialog, actor)?.dv ?? {})) out[id] = (out[id] ?? 0) + pct;
+  return out;
+}
+
+/** Percent change for one damage instance (types: Set or array). */
+function instancePercent(pcts, types) {
+  const set = types instanceof Set ? types : new Set(types ?? []);
+  let pct = 0;
+  for (const [id, p] of Object.entries(pcts)) if (p && set.has(id)) pct += p;
+  return pct;
+}
+
+// Quick apply (plain click on a damage button) skips PF1's dialog and all of its defense math.
+//
+//  - Without PF1 Automate Damage: run PF1's own apply-damage calculation headless (the dialog's
+//    constructor computes everything without rendering), so a plain click gets exactly what
+//    shift-click shows: immunity, DR, energy resistance, hardness, this module's percentages and
+//    Incoming defenses.
+//  - With PF1 Automate Damage handling the click: it already did immunity / DR / resistance /
+//    hardness and the actor's own PF1 vulnerabilities (x1.5), so only this module's percentages
+//    are added on top.
+//
+// PF1 strips per-part amounts when it clones the damage parts for a quick apply, so the parts are
+// rebuilt from the chat message's stored rolls and scaled to the value being applied (Apply Half).
+
+function rawDamageParts(options) {
+  const parts = [];
+  const cm = options.message;
+  const attack = cm?.systemRolls?.attacks?.[Number(options.attackIndex)];
+  const add = (rolls) => {
+    for (const dmg of rolls?.rolls ?? rolls ?? []) {
+      const types = dmg.damageType?.types ?? new Set();
+      parts.push({ value: Number(dmg.total ?? 0), types });
+    }
+  };
+  if (attack) {
+    add(attack.damage);
+    if (options.isCritical) add(attack.critDamage);
+  }
+  if (!parts.length) {
+    for (const i of options.instances ?? []) parts.push({ value: Number(i.value ?? i.total ?? 0), types: i.types ?? new Set() });
+  }
+  if (parts.length === 1 && !(parts[0].value > 0)) parts[0].value = Number(options.value) || 0;
+  return parts.filter((p) => p.value > 0);
+}
+
+/** Scale parts so they add up to `value` (keeps proportions; remainder goes to the largest part). */
+function scaleParts(parts, value) {
+  const total = parts.reduce((sum, p) => sum + p.value, 0);
+  if (!total || total === value) return parts;
+  const scaled = parts.map((p) => ({ ...p, value: Math.floor((p.value * value) / total) }));
+  const diff = value - scaled.reduce((sum, p) => sum + p.value, 0);
+  if (diff && scaled.length) scaled.reduce((a, b) => (b.value > a.value ? b : a)).value += diff;
+  return scaled;
+}
+
+const automateDamageHandles = () =>
+  !!game.modules.get("pf1-automate-damage")?.active && (canvas?.tokens?.controlled?.length ?? 0) > 0;
+
+/** Full PF1 apply-damage math for one actor, without showing the dialog. Returns the final damage. */
+function headlessDamage(actor, options, parts) {
+  const instances = parts.map((p) => {
+    const part = new pf1.models.action.DamagePartModel({ types: [...p.types] });
+    part.value = p.value;
+    return part;
+  });
+  const app = new pf1.applications.ApplyDamage({
+    value: options.value,
+    reduction: 0,
+    instances,
+    targets: [actor],
+    action: options.action,
+    item: options.item,
+    message: options.message,
+    attackIndex: options.attackIndex,
+    reference: options.reference,
+    isCritical: options.isCritical,
+    critMult: options.critMult,
+    asNonlethal: options.asNonlethal,
+    asWounds: options.asWounds,
+  });
+  const target = app.targets?.get(actor.uuid) ?? [...(app.targets?.values?.() ?? [])][0];
+  if (!target) return null;
+  return { total: Math.max(0, Math.floor(target.total ?? target.value ?? 0)), reduction: target.reduction };
+}
+
+Hooks.on("pf1ApplyDamage", (actor, options) => {
+  try {
+    if (options.dialog || options._pf1AutomateDamageDialog) return; // dialog path already did it
+    if (!(options.value > 0)) return;
+
+    const parts = scaleParts(rawDamageParts(options), Number(options.value));
+
+    if (automateDamageHandles()) {
+      // Automate Damage already handled everything except this module's percentages.
+      if (!applyVulnerabilities()) return;
+      const pcts = vulnerabilityPercents({ options: { action: options.action } }, actor, { excludeNative: true });
+      if (!Object.values(pcts).some(Boolean)) return;
+      const total = parts.reduce((sum, p) => sum + p.value, 0);
+      if (!total) return;
+      const weighted = parts.reduce((sum, p) => sum + p.value * instancePercent(pcts, p.types), 0) / total;
+      if (!weighted) return;
+      const before = options.value;
+      options.value = Math.max(0, Math.floor((before * (100 + weighted)) / 100));
+      console.debug(`${ID} | ${actor.name} (Automate Damage): ${before} -> ${options.value} (${weighted.toFixed(1)}%)`);
+      return;
+    }
+
+    if (!quickApplyDefenses()) return;
+    const result = headlessDamage(actor, options, parts);
+    if (!result) return;
+    const before = options.value;
+    options.value = result.total;
+    console.debug(`${ID} | ${actor.name}: ${before} -> ${options.value}`, result.reduction);
+  } catch (err) {
+    console.error(`${ID} | quick-apply defenses failed; applying raw damage`, err);
+  }
+});
+
+/** Footnote lines naming targets' vulnerabilities / resistances that this attack's damage hits. */
+function vulnerabilityFootnotes(actionUse) {
+  if (!applyVulnerabilities() || !footnoteVulnerabilities()) return [];
+  const action = actionUse.shared?.action ?? actionUse.action;
+  if (!action?.hasDamage) return [];
+  const attackTypes = new Set();
+  for (const part of action.damage?.parts ?? []) for (const t of part.types ?? []) attackTypes.add(t);
+
+  const lines = [];
+  const targets = actionUse.shared?.targets?.length ? actionUse.shared.targets : [...(game.user?.targets ?? [])];
+  for (const token of targets) {
+    const actor = token.actor;
+    if (!actor || actor === actionUse.actor) continue;
+    const pcts = vulnerabilityPercents({ options: { action } }, actor);
+    const hits = Object.entries(pcts).filter(([id, p]) => p && (!attackTypes.size || attackTypes.has(id)));
+    if (!hits.length) continue;
+    const parts = hits.map(([id, p]) => {
+      const name = loc(pf1.registry.damageTypes.get(id)?.name ?? id);
+      return `${name} ${p > 0 ? "+" : ""}${p}%`;
+    });
+    lines.push({ text: `${token.name ?? actor.name}: ${parts.join(", ")}` });
+  }
+  return lines;
+}
+
+/** AC / CMD from an Incoming item, as a penalty on a matching attacker's roll. */
+const AC_TARGETS = ["ac", "aac", "sac", "nac", "tac", "ffac"];
+const CMD_TARGETS = ["cmd", "ffcmd"];
+function incomingDefensePenalties(actionUse, flip) {
+  const bonus = registered.find((r) => r.def.kind === "bonus");
+  if (!bonus || !flip) return [];
+  const isManeuver = ["mcman", "rcman"].includes(actionUse.shared?.action?.actionType);
+  const relevant = isManeuver ? CMD_TARGETS : AC_TARGETS;
+  const parts = [];
+  for (const item of flip.items) {
+    if (!item.hasItemBooleanFlag(bonus.Bonus.key)) continue;
+    const chosen = flag(item, `${bonus.Bonus.key}-chosen`) ?? [];
+    if (!chosen.some((t) => relevant.includes(t))) continue;
+    if (!incomingApplies(item, actionUse.actor, actionUse, flip.savedTargets.get(item))) continue;
+    const rd = { ...item.getRollData(), attacker: flip.attackerData, defender: flip.ownerData.get(item) ?? {} };
+    const value = evalFormula(flag(item, `${bonus.Bonus.key}-formula`), rd);
+    if (value) parts.push(`${-value}[${item.name.replace(/[\[\]]/g, "")}]`);
+  }
+  return parts;
+}
+
+Hooks.on("pf1CreateActionUse", (actionUse) => {
+  try {
+    const flip = activeFlips.get(actionUse.actor);
+    const parts = incomingDefensePenalties(actionUse, flip);
+    if (parts.length) actionUse.shared.attackBonus.push(...parts);
+  } catch (err) {
+    console.error(`${ID} | incoming AC/CMD failed`, err);
+  }
+});
+
+Hooks.once("init", () => {
+  if (!globalThis.libWrapper) return;
+
+  // Immunities / vulnerabilities from Incoming items, present only while the dialog builds targets.
+  libWrapper.register(
+    ID,
+    "pf1.applications.ApplyDamage.prototype._prepareTargets",
+    function (wrapped, ...args) {
+      const added = [];
+      for (const actor of this.options?.targets ?? []) {
+        const incoming = incomingDefensesFor(this, actor);
+        if (!incoming) continue;
+        for (const kind of ["di", "dv"]) {
+          const set = actor.system?.traits?.[kind]?.standard;
+          if (!set) continue;
+          if (kind === "dv") {
+            const custom = actor.system?.traits?.dv?.custom;
+            if (!custom) continue;
+            for (const [id, pct] of Object.entries(incoming.dv)) {
+              if (!pct) continue;
+              const label = `${percentLabel(id, pct)} (this attack)`;
+              if (!custom.has(label)) {
+                custom.add(label);
+                added.push([custom, label]);
+              }
+            }
+            continue;
+          }
+          for (const id of incoming.di) {
+            if (!set.has(id)) {
+              set.add(id);
+              added.push([set, id]);
+            }
+          }
+        }
+      }
+      try {
+        return wrapped(...args);
+      } finally {
+        for (const [set, id] of added) set.delete(id);
+      }
+    },
+    "WRAPPER"
+  );
+
+  // Vulnerability / percentage resistance per damage type (PF1 itself only lists vulnerabilities).
+  libWrapper.register(
+    ID,
+    "pf1.applications.ApplyDamage.prototype._refreshTarget",
+    function (wrapped, targetId, ...rest) {
+      const result = wrapped(targetId, ...rest);
+      if (!applyVulnerabilities()) return result;
+      const target = this.targets?.get(targetId);
+      if (!target) return result;
+
+      const pcts = vulnerabilityPercents(this, target.actor);
+      const listed = Object.keys(pcts).filter((id) => pcts[id]);
+      if (!listed.length) return result;
+
+      let delta = 0;
+      for (const instance of target.instances ?? []) {
+        if (instance.immune || !(instance.total > 0)) continue;
+        const types = instance.typeIds ?? new Set(instance.types ?? []);
+        // Mixed damage: percentages of every matching type add up.
+        const pct = listed.filter((id) => types.has(id)).reduce((sum, id) => sum + pcts[id], 0);
+        if (!pct) continue;
+        const next = Math.max(0, Math.floor((instance.total * (100 + pct)) / 100));
+        delta += next - instance.total;
+        instance.total = next;
+      }
+      if (delta) {
+        target.value = target.instances.reduce((sum, i) => sum + (i.total || 0), 0);
+        target.total = target.value;
+        target.reduction.vulnerable = delta;
+        // The dialog applies (value - reduction.total); a negative reduction adds damage.
+        target.reduction.total -= delta;
+      }
+      for (const v of target.dv ?? []) {
+        const pct = pcts[v.id];
+        if (!v.id || !pct || v._pf1rbxrLabeled) continue;
+        v.label = `${v.label} (${pct > 0 ? "+" : ""}${pct}%)`;
+        v._pf1rbxrLabeled = true;
+      }
+      return result;
+    },
+    "WRAPPER"
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// PF1 Automate Damage reads DR / energy resistance straight from actor.system.traits, where this
+// module's entries are never stored. While it handles a plain click, write them in temporarily
+// (passive + Incoming vs this attack), plus Incoming immunities, then restore.
+// ---------------------------------------------------------------------------------------------
+
+Hooks.once("init", () => {
+  if (!globalThis.libWrapper) return;
+  libWrapper.register(
+    ID,
+    "pf1.documents.actor.ActorPF.applyDamage",
+    async function (wrapped, value = 0, options = {}, ...rest) {
+      const skipsDialog = pf1.skipConfirmPrompt ? options?.forceDialog : !options?.forceDialog;
+      if (!skipsDialog || !automateDamageHandles() || !(value > 0)) return wrapped(value, options, ...rest);
+
+      const actors = new Set(
+        [...(options?.targets ?? []), ...(canvas?.tokens?.controlled ?? [])]
+          .map((t) => t?.actor ?? t)
+          .filter((a) => a instanceof Actor && a.system?.traits)
+      );
+      const restore = [];
+      for (const actor of actors) {
+        if (injectedActors.has(actor)) continue;
+        let incoming = null;
+        try {
+          incoming = options?.action ? computeIncomingDefenses(actor, options.action) : null;
+        } catch (err) {
+          console.error(`${ID} | incoming defenses failed for ${actor.name}`, err);
+        }
+        for (const type of ["dr", "eres"]) {
+          const res = actor.system.traits[type];
+          if (!res) continue;
+          const entries = derivedResistances(actor, type, incoming?.[type]);
+          if (!entries.length) continue;
+          const original = res.value;
+          res.value = [...(Array.isArray(original) ? original : []), ...entries];
+          restore.push(() => (res.value = original));
+        }
+        const di = actor.system.traits.di?.standard;
+        for (const id of incoming?.di ?? []) {
+          if (di && !di.has(id)) {
+            di.add(id);
+            restore.push(() => di.delete(id));
+          }
+        }
+        injectedActors.add(actor);
+        restore.push(() => injectedActors.delete(actor));
+      }
+      try {
+        return await wrapped(value, options, ...rest);
+      } finally {
+        for (const undo of restore.reverse()) undo();
+      }
+    },
+    "WRAPPER"
+  );
+});

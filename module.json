@@ -1,0 +1,42 @@
+{
+  "id": "shou-pf1-defense-changes-rb",
+  "title": "Shou PF1 Roll Bonuses: Defenses",
+  "description": "Roll Bonuses bonus types for typed AC / CMD / save / SR bonuses, damage reduction, energy resistance, damage and condition immunity and damage vulnerability. Passive by default; gated by any Roll Bonuses conditional targets on the item. Also adds an Equipped Gear conditional target (self or targeted token). Works on its own; pf1-defense-changes is not required. Adds an Incoming target that flips an item's Roll Bonuses bonuses onto attacks made against its owner (@attacker / @defender available in formulas).",
+  "version": "0.12.0",
+  "compatibility": {
+    "minimum": "12",
+    "verified": "13"
+  },
+  "authors": [
+    {
+      "name": "Shou"
+    }
+  ],
+  "esmodules": [
+    "scripts/rb-compat.mjs"
+  ],
+  "relationships": {
+    "requires": [
+      {
+        "id": "ckl-roll-bonuses",
+        "type": "module"
+      },
+      {
+        "id": "lib-wrapper",
+        "type": "module"
+      }
+    ],
+    "systems": [
+      {
+        "id": "pf1",
+        "type": "system",
+        "compatibility": {
+          "minimum": "11"
+        }
+      }
+    ]
+  },
+  "url": "https://github.com/ScrapPlus/shou-pf1-defense-changes-rb",
+  "manifest": "https://github.com/ScrapPlus/shou-pf1-defense-changes-rb/releases/latest/download/module.json",
+  "download": "https://github.com/ScrapPlus/shou-pf1-defense-changes-rb/releases/download/v0.12.0/module.zip"
+}

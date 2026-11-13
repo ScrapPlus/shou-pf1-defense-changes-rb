@@ -1,0 +1,41 @@
+name: Release
+
+# Publish a GitHub release with a tag like v1.2.3. This workflow sets the
+# version and download URL in module.json, zips the module, and attaches
+# module.json + module.zip to the release so Foundry can install it from
+#   https://github.com/<owner>/<repo>/releases/latest/download/module.json
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update module.json for this release
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          BASE="https://github.com/${GITHUB_REPOSITORY}"
+          jq --arg v "$VERSION" \
+             --arg u "$BASE" \
+             --arg m "$BASE/releases/latest/download/module.json" \
+             --arg d "$BASE/releases/download/$TAG/module.zip" \
+             '.version=$v | .url=$u | .manifest=$m | .download=$d' \
+             module.json > module.json.tmp
+          mv module.json.tmp module.json
+
+      - name: Zip module
+        run: zip -r module.zip . -x ".git/*" ".github/*" "tools/*" ".gitignore" ".gitattributes"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            module.json
+            module.zip

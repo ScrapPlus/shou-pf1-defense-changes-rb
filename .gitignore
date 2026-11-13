@@ -1,0 +1,11 @@
+# Foundry LevelDB runtime files
+packs/**/LOCK
+packs/**/LOG
+packs/**/LOG.old
+
+# Backups and build output
+*.bak
+*.zip
+node_modules/
+.DS_Store
+Thumbs.db
