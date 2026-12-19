@@ -1,3 +1,39 @@
+
+// PF1 v12 only applies a Change to paths it registered up front (actor.changeOverrides), and it
+// builds that list without this hook, so custom paths added here would be dropped. Register them.
+function registerNewPaths(count, _target, result, { actor } = {}) {
+  const overrides = actor?.changeOverrides;
+  if (!overrides) return;
+  for (const path of result.slice(count)) {
+    if (overrides[path]) continue;
+    const entry = { add: Object.create(null), set: Object.create(null) };
+    for (const type of Object.keys(pf1.config.bonusTypes)) {
+      entry.add[type] = { value: null, sources: [] };
+      entry.set[type] = { value: null, sources: [] };
+    }
+    overrides[path] = entry;
+  }
+}
+registerNewPaths.before = (_target, result) => result.length;
+// PF1 v12 renamed its hooks and changed some arguments (the old names are removed in PF1 v13).
+// These map each old hook to its new one and pass the arguments in the old order.
+const PF1_HOOKS = {
+  pf1AddDefaultChanges: ["pf1.change.defaults", (actor, changes) => [actor, changes]],
+  pf1ApplyDamage: ["pf1.damage.configure", (actor, options) => [actor, options]],
+  pf1CreateActionUse: ["pf1.action.init", (actionUse) => [actionUse]],
+  pf1GetChangeFlat: ["pf1.change.targets", (target, result, { type, value, actor } = {}) => [result, target, type, value, actor], registerNewPaths],
+  pf1PrepareDerivedActorData: ["pf1.actor.prepareDerivedData", (actor) => [actor]],
+};
+function onPf1Hook(oldName, fn) {
+  const [name, args, after] = PF1_HOOKS[oldName];
+  return Hooks.on(name, (...a) => {
+    const state = after?.before?.(...a);
+    const result = fn(...args(...a));
+    after?.(state, ...a);
+    return result;
+  });
+}
+
 const ID = "shou-pf1-defense-changes-rb";
 const RB = "ckl-roll-bonuses";
 
@@ -54,7 +90,7 @@ function conditionsMet(item, actor) {
 }
 
 function makeChange(item, { target, formula, type = "untyped" }) {
-  return new pf1.components.ItemChange(
+  return new pf1.models.components.Change(
     {
       _id: foundry.utils.randomID(16),
       formula: `${formula}`,
@@ -671,7 +707,7 @@ function incomingApplies(source, attacker, doc, savedTargets) {
   const targets = (savedTargets ?? []).filter((t) => t !== IncomingTarget && t.key !== incomingKey());
   if (!targets.length) return true;
   const mode = flag(source, "target-toggle") === "all" ? "every" : "some";
-  const docItem = doc instanceof pf1.documents.item.ItemPF ? doc : doc?.item;
+  const docItem = doc instanceof pf1.documents.ItemPF ? doc : doc?.item;
   return targets[mode]((t) => {
     try {
       if (t.isConditionalTarget) return (t._filterToApplicableSources(attacker, [source], doc) ?? []).includes(source);
@@ -796,7 +832,7 @@ Hooks.once("init", () => {
   // The whole lifetime of an item use: dialog, rolls and chat card.
   libWrapper.register(
     ID,
-    "pf1.documents.item.ItemPF.prototype.use",
+    "pf1.documents.ItemPF.prototype.use",
     async function (wrapped, ...args) {
       const attacker = this.actor;
       let flip = null;
@@ -817,7 +853,7 @@ Hooks.once("init", () => {
   // Every flag rebuild: hide owners' Incoming items from them; re-lend borrowed items mid-use.
   libWrapper.register(
     ID,
-    "pf1.documents.actor.ActorPF.prototype._prepareItemFlags",
+    "pf1.documents.ActorPF.prototype._prepareItemFlags",
     function (wrapped, ...args) {
       const result = wrapped(...args);
       try {
@@ -835,7 +871,7 @@ Hooks.once("init", () => {
   // Name the borrowed items on the chat card so everyone sees why the roll changed.
   libWrapper.register(
     ID,
-    "pf1.actionUse.ActionUse.prototype.addFootnotes",
+    "pf1.components.ActionUse.prototype.addFootnotes",
     async function (wrapped, ...args) {
       const result = await wrapped(...args);
       try {
@@ -866,7 +902,7 @@ Hooks.once("init", () => {
 });
 
 // @attacker / @defender for formulas PF1 evaluates during the attack.
-Hooks.on("pf1CreateActionUse", (actionUse) => {
+onPf1Hook("pf1CreateActionUse", (actionUse) => {
   const rd = actionUse.shared?.rollData;
   if (!rd) return;
   try {
@@ -944,7 +980,7 @@ for (const hook of ["init", "setup", "ready"]) {
   });
 }
 
-Hooks.on("pf1AddDefaultChanges", (actor, tempChanges) => {
+onPf1Hook("pf1AddDefaultChanges", (actor, tempChanges) => {
   if (!rb || !registered.length) return;
   const flags = actor.itemFlags?.boolean;
   if (!flags) return;
@@ -965,24 +1001,54 @@ Hooks.on("pf1AddDefaultChanges", (actor, tempChanges) => {
 // ---------------------------------------------------------------------------------------------
 // Defense plumbing (self-contained; does not depend on shou-pf1-defense-changes)
 //
-//  - Changes targeting "rbxr.<kind>.<id>" are mapped by pf1GetChangeFlat to
+//  - Changes targeting "rbxr.<kind>.<id>" are mapped by pf1.change.targets to
 //    system.<SCRATCH>.<kind>.<id>, so PF1's own change code totals them (formulas, bonus types,
 //    stacking). That scratch data is rebuilt on every data prep.
 //  - di / dv / ci: added to the prepared trait Sets after changes run. Prepared data is never saved.
 //  - dr / eres: the DR/ER editor reads prepared data and would save derived entries, so they are
-//    injected only while PF1 builds its resistance lists (sheet notes and the apply-damage dialog).
+//    added only where PF1 reads them: ActorPF#getDefenses and the sheet's resistance labels.
 // ---------------------------------------------------------------------------------------------
 
 const PREFIX = "rbxr.";
 const SCRATCH = "pf1rbxr";
 
-Hooks.on("pf1GetChangeFlat", (result, target) => {
+onPf1Hook("pf1GetChangeFlat", (result, target) => {
   if (typeof target === "string" && target.startsWith(PREFIX)) {
     result.push(`system.${SCRATCH}.${target.slice(PREFIX.length)}`);
   }
 });
 
-Hooks.on("pf1PrepareDerivedActorData", (actor) => {
+/**
+ * Tag the prepared DR / ER lists so the sheet's label formatter can find their actor. PF1 v12 rebuilds
+ * these lists after pf1.actor.prepareDerivedData (in _finalizeResistances), so tag once preparation ends.
+ */
+function tagResistanceLists(actor) {
+  for (const kind of ["dr", "eres"]) {
+    const list = actor?.system?.traits?.[kind];
+    if (!Array.isArray(list)) continue;
+    Object.defineProperty(list, TRAIT_ACTOR, { value: actor, configurable: true });
+    Object.defineProperty(list, TRAIT_KIND, { value: kind, configurable: true });
+  }
+}
+Hooks.once("init", () => {
+  if (!globalThis.libWrapper) return;
+  libWrapper.register(
+    ID,
+    "pf1.documents.ActorPF.prototype.prepareDerivedData",
+    function (wrapped, ...args) {
+      const result = wrapped(...args);
+      try {
+        tagResistanceLists(this);
+      } catch (err) {
+        console.error(`${ID} | could not tag resistances`, err);
+      }
+      return result;
+    },
+    "WRAPPER"
+  );
+});
+
+onPf1Hook("pf1PrepareDerivedActorData", (actor) => {
   const scratch = actor.system?.[SCRATCH];
   if (!scratch) return;
   for (const kind of ["di", "ci"]) {
@@ -1028,64 +1094,62 @@ function derivedResistances(actor, type, extraValues = null) {
 /** Actors whose derived entries are currently written into traits (so nothing adds them twice). */
 const injectedActors = new Set();
 
-/**
- * Run fn with derived entries temporarily appended to actor.system.traits[type].value.
- * `post(result, entries, baseLength)` can fix up PF1's output for those entries.
- */
-function withDerivedResistances(actor, type, fn, extraValues = null, post = null) {
-  if (injectedActors.has(actor)) return fn();
-  const entries = derivedResistances(actor, type, extraValues);
-  const res = actor?.system?.traits?.[type];
-  if (!entries.length || !res) return fn();
-  const original = res.value;
-  const base = Array.isArray(original) ? original : [];
-  res.value = [...base, ...entries];
+/** Per-attack extra values (Incoming items) for an actor while PF1 reads its defenses: actor -> { dr, eres }. */
+const tempExtras = new Map();
+
+const resKind = (type) => (type === "er" ? "eres" : type);
+
+/** One of this module's entries in PF1 v12's format (types is a Set). Marked so it can be found again. */
+const toPf1Entry = (entry) => ({
+  amount: entry.amount,
+  formula: `${entry.amount}`,
+  operator: entry.operator,
+  types: new Set(entry.types),
+  _pf1rbxr: entry,
+});
+
+/** Append this module's entries (passive + any per-attack extras) to a PF1 resistance list. */
+function addDerived(actor, kind, list) {
+  if (!actor || injectedActors.has(actor)) return list;
+  const entries = derivedResistances(actor, kind, tempExtras.get(actor)?.[kind]).map(toPf1Entry);
+  return entries.length ? [...(Array.isArray(list) ? list : []), ...entries] : list;
+}
+
+/** Run fn while `extraValues` count as part of actor's `type` resistances. */
+function withExtraResistances(actor, type, extraValues, fn) {
+  const kind = resKind(type);
+  if (!actor || !extraValues || !Object.keys(extraValues).length) return fn();
+  const prev = tempExtras.get(actor);
+  tempExtras.set(actor, { ...prev, [kind]: extraValues });
   try {
-    const result = fn();
-    try {
-      post?.(result, entries, base.length);
-    } catch (err) {
-      console.error(`${ID} | resistance post-processing failed`, err);
-    }
-    return result;
+    return fn();
   } finally {
-    res.value = original;
+    if (prev) tempExtras.set(actor, prev);
+    else tempExtras.delete(actor);
   }
 }
 
 /**
- * PF1 reads at most two types per DR entry. For entries with more, restore the full type list on
- * the parsed result, rebuild its label and recompute whether it is active, exactly as PF1 does.
+ * PF1 v12 handles any number of types per entry, but always treats DR types as "or" (any one of
+ * them bypasses it). For this module's "and" DR (the attack needs all of the types), recompute
+ * whether the entry is active and relabel it.
  */
-function fixApplyDamageResistances(dialog, results, entries, type) {
-  if (!Array.isArray(results)) return;
-  const tail = results.slice(results.length - entries.length);
+function fixApplyDamageResistances(dialog, results, type) {
+  if (!Array.isArray(results) || type !== "dr") return;
   const instances = dialog.instances ?? [];
-  const allTypes = new Set(instances.flatMap((i) => [...(i.typeIds ?? i.types ?? [])]));
   const common = new Set();
   if (dialog.isMagic) common.add("magic");
   for (const m of dialog.materials ?? []) common.add(m);
-  for (const t of common) allTypes.add(t);
-
-  entries.forEach((entry, i) => {
-    const res = tail[i];
-    if (!res || entry.types.length <= 2) return;
-    res.types = [...entry.types];
-    res.typeIds = new Set(entry.types);
+  const iTypes = (inst) => new Set([...(inst.typeIds ?? inst.types ?? []), ...common]);
+  for (const res of results) {
+    const entry = res?._pf1rbxr;
+    if (!entry || entry.operator !== false || entry.types.length < 2) continue;
+    const ids = [...(res.typeIds ?? entry.types)];
     res.label = resistLabel(entry, type);
-    for (const t of res.typeIds) dialog.resistanceIds?.add?.(t);
-    if (!res.isDR) return;
-    const ids = res.typeIds;
-    const iTypes = (inst) => new Set([...(inst.typeIds ?? inst.types ?? []), ...common]);
-    if (res.operator) {
-      res.active = ![...ids].some((t) => allTypes.has(t)) || instances.some((inst) => ![...ids].some((t) => iTypes(inst).has(t)));
-    } else {
-      res.active = ![...ids].every((t) => allTypes.has(t)) || !instances.every((inst) => ![...ids].some((t) => iTypes(inst).has(t)));
-    }
-    res.disabled = res.active
-      ? false
-      : [...ids].every((t) => common.has(t)) || instances.every((inst) => [...ids].some((t) => (inst.typeIds ?? new Set()).has(t)));
-  });
+    // Bypassed only by an instance that has every listed type.
+    res.active = !instances.length || instances.some((inst) => !ids.every((t) => iTypes(inst).has(t)));
+    res.disabled = !res.active;
+  }
 }
 
 Hooks.once("init", () => {
@@ -1096,32 +1160,51 @@ Hooks.once("init", () => {
     return;
   }
 
+  // Apply damage (and anything else asking for an actor's defenses) reads ActorPF#getDefenses.
   libWrapper.register(
     ID,
-    "pf1.documents.actor.ActorPF.prototype.parseResistances",
-    function (wrapped, type, ...rest) {
-      return withDerivedResistances(this, type, () => wrapped(type, ...rest), null, (result, entries, base) => {
-        // Sheet labels: PF1 keys value entries "1", "2", ... and only names two types.
-        entries.forEach((entry, i) => {
-          if (entry.types.length > 2 && result) result[`${base + i + 1}`] = resistLabel(entry, type);
-        });
-      });
+    "pf1.documents.ActorPF.prototype.getDefenses",
+    function (wrapped, ...args) {
+      const defs = wrapped(...args);
+      if (!defs) return defs;
+      return { ...defs, dr: addDerived(this, "dr", defs.dr), er: addDerived(this, "eres", defs.er) };
     },
     "WRAPPER"
   );
 
+  // Sheets format the prepared traits.dr / traits.eres lists, which carry a link to their actor.
+  libWrapper.register(
+    ID,
+    "pf1.utils.internal.parseResistances",
+    function (wrapped, res, type, ...rest) {
+      const actor = res?.[TRAIT_ACTOR];
+      return wrapped(actor ? addDerived(actor, res[TRAIT_KIND], res) : res, type, ...rest);
+    },
+    "WRAPPER"
+  );
+
+  // The dialog adds per-attack Incoming defenses, and fixes "and" DR.
   libWrapper.register(
     ID,
     "pf1.applications.ApplyDamage.prototype.getResistances",
-    function (wrapped, actor, type = "dr", ...rest) {
-      const incoming = incomingDefensesFor(this, actor);
-      return withDerivedResistances(actor, type, () => wrapped(actor, type, ...rest), incoming?.[type], (result, entries) =>
-        fixApplyDamageResistances(this, result, entries, type)
+    function (wrapped, actor, type = "dr", defs, ...rest) {
+      const extra = incomingDefensesFor(this, actor)?.[resKind(type)];
+      const result = withExtraResistances(actor, type, extra, () =>
+        wrapped(actor, type, extra ? actor.getDefenses() : defs, ...rest)
       );
+      try {
+        fixApplyDamageResistances(this, result, type);
+      } catch (err) {
+        console.error(`${ID} | resistance post-processing failed`, err);
+      }
+      return result;
     },
     "WRAPPER"
   );
 });
+
+const TRAIT_ACTOR = Symbol("pf1rbxr.actor");
+const TRAIT_KIND = Symbol("pf1rbxr.kind");
 
 // ---------------------------------------------------------------------------------------------
 // Incoming defenses: DR / resistance / immunity / vulnerability (and AC / CMD) on an Incoming item
@@ -1292,7 +1375,7 @@ function headlessDamage(actor, options, parts) {
   return { total: Math.max(0, Math.floor(target.total ?? target.value ?? 0)), reduction: target.reduction };
 }
 
-Hooks.on("pf1ApplyDamage", (actor, options) => {
+onPf1Hook("pf1ApplyDamage", (actor, options) => {
   try {
     if (options.dialog || options._pf1AutomateDamageDialog) return; // dialog path already did it
     if (!(options.value > 0)) return;
@@ -1371,7 +1454,7 @@ function incomingDefensePenalties(actionUse, flip) {
   return parts;
 }
 
-Hooks.on("pf1CreateActionUse", (actionUse) => {
+onPf1Hook("pf1CreateActionUse", (actionUse) => {
   try {
     const flip = activeFlips.get(actionUse.actor);
     const parts = incomingDefensePenalties(actionUse, flip);
@@ -1471,8 +1554,8 @@ Hooks.once("init", () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// PF1 Automate Damage reads DR / energy resistance straight from actor.system.traits, where this
-// module's entries are never stored. While it handles a plain click, write them in temporarily
+// PF1 Automate Damage reads DR / energy resistance straight from actor.system.traits (arrays in
+// PF1 v12), where this module's entries are never stored. While it handles a plain click, add them temporarily
 // (passive + Incoming vs this attack), plus Incoming immunities, then restore.
 // ---------------------------------------------------------------------------------------------
 
@@ -1480,9 +1563,13 @@ Hooks.once("init", () => {
   if (!globalThis.libWrapper) return;
   libWrapper.register(
     ID,
-    "pf1.documents.actor.ActorPF.applyDamage",
+    "pf1.documents.ActorPF.applyDamage",
     async function (wrapped, value = 0, options = {}, ...rest) {
-      const skipsDialog = pf1.skipConfirmPrompt ? options?.forceDialog : !options?.forceDialog;
+      const dialogOpt = options?.dialog ?? options?.forceDialog;
+      const skipsDialog =
+        typeof dialogOpt === "boolean"
+          ? !dialogOpt
+          : pf1.utils.internal.getSkipDialog("skipApplyDamageDialogs", options?.event?.shiftKey);
       if (!skipsDialog || !automateDamageHandles() || !(value > 0)) return wrapped(value, options, ...rest);
 
       const actors = new Set(
@@ -1501,12 +1588,12 @@ Hooks.once("init", () => {
         }
         for (const type of ["dr", "eres"]) {
           const res = actor.system.traits[type];
-          if (!res) continue;
-          const entries = derivedResistances(actor, type, incoming?.[type]);
+          if (!Array.isArray(res)) continue;
+          const entries = derivedResistances(actor, type, incoming?.[type]).map(toPf1Entry);
           if (!entries.length) continue;
-          const original = res.value;
-          res.value = [...(Array.isArray(original) ? original : []), ...entries];
-          restore.push(() => (res.value = original));
+          const length = res.length;
+          res.push(...entries);
+          restore.push(() => res.splice(length));
         }
         const di = actor.system.traits.di?.standard;
         for (const id of incoming?.di ?? []) {
