@@ -50,7 +50,7 @@ Put **Incoming (attacks against me)** on an item together with any Roll Bonuses 
 ## Settings
 | Setting | Default |
 |---|---|
-| **Apply damage vulnerabilities**: apply +50% for the actor's own PF1 vulnerabilities and the percentages from this module, after immunity, DR and resistance | On |
+| **Apply damage vulnerabilities**: apply the percentages from this module (PF1 itself applies +50% for the actor's own vulnerabilities), after immunity, DR and resistance | On |
 | **Apply defenses on plain-click damage**: a plain click on a damage button runs PF1's full apply-damage calculation, as shift-click would, without the dialog. Skipped when PF1 Automate Damage handles the click | On |
 | **Show vulnerabilities in attack footnotes**: lists each target's vulnerability / resistance percentages that the attack's damage types hit. Visible to everyone who can see the card | On |
 | **Stack DR and energy resistance**: when off, only the highest value of each type applies (the core rule) | Off |

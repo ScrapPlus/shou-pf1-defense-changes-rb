@@ -219,7 +219,7 @@ const applyVulnerabilities = () => {
 Hooks.once("init", () => {
   game.settings.register(ID, SETTING_VULN, {
     name: "Apply damage vulnerabilities",
-    hint: "PF1 only lists vulnerabilities in the apply-damage dialog. When on, they are applied: +50% for an actor's own vulnerabilities, or the percent set on Vulnerability / Resistance bonuses (negative = resistance), after immunity, DR and resistance.",
+    hint: "PF1 itself applies +50% for an actor's own vulnerabilities. When on, the percent set on Vulnerability / Resistance bonuses is applied too (negative = resistance), after immunity, DR and resistance.",
     scope: "world",
     config: true,
     type: Boolean,
@@ -254,7 +254,9 @@ Hooks.once("init", () => {
     onChange: () => {
       for (const actor of game.actors ?? []) actor.reset?.();
       for (const token of canvas?.tokens?.placeables ?? []) if (!token.document.actorLink) token.actor?.reset?.();
-      for (const app of Object.values(ui.windows)) if (app.actor || app.document?.actor) app.render?.();
+      for (const app of [...foundry.applications.instances.values(), ...Object.values(ui.windows)]) {
+        if (app.actor || app.document?.actor) app.render?.();
+      }
     },
   });
 });
@@ -657,7 +659,8 @@ function rbKeySets() {
 /** Keys an Incoming item is lent to the attacker under: its bonuses, plus the Incoming target. */
 function lentKeys(item) {
   const { ours, bonusKeys } = rbKeySets();
-  const keys = Object.keys(item.system.flags?.boolean ?? {}).filter((k) => bonusKeys.has(k) && !ours.has(k));
+  const flags = item.system.flags?.boolean ?? []; // a Set in PF1 v12
+  const keys = [...flags].filter((k) => bonusKeys.has(k) && !ours.has(k));
   keys.push(incomingKey());
   return keys;
 }
@@ -820,7 +823,10 @@ function endFlip(attacker, flip) {
   for (const [item, real] of flip.savedTargets) if (item[RB]) item[RB].targets = real;
   recacheFormulas(flip, true);
   try {
-    attacker._prepareItemFlags?.(); // rebuild the attacker's real flags without the borrowed items
+    // Rebuild the attacker's real flags without the borrowed items. PF1 v12's _prepareItemFlags only adds.
+    attacker.itemFlags.boolean = Object.create(null);
+    attacker.itemFlags.dictionary = Object.create(null);
+    attacker._prepareItemFlags();
   } catch (err) {
     console.error(`${ID} | could not restore item flags on ${attacker.name}`, err);
   }
@@ -1099,13 +1105,13 @@ const tempExtras = new Map();
 
 const resKind = (type) => (type === "er" ? "eres" : type);
 
-/** One of this module's entries in PF1 v12's format (types is a Set). Marked so it can be found again. */
+/** One of this module's entries in PF1 v12's format (types is a Set). Marked so it can be found again (PF1 drops keys starting with "_" when it copies entries). */
 const toPf1Entry = (entry) => ({
   amount: entry.amount,
   formula: `${entry.amount}`,
   operator: entry.operator,
   types: new Set(entry.types),
-  _pf1rbxr: entry,
+  pf1rbxr: entry,
 });
 
 /** Append this module's entries (passive + any per-attack extras) to a PF1 resistance list. */
@@ -1142,7 +1148,7 @@ function fixApplyDamageResistances(dialog, results, type) {
   for (const m of dialog.materials ?? []) common.add(m);
   const iTypes = (inst) => new Set([...(inst.typeIds ?? inst.types ?? []), ...common]);
   for (const res of results) {
-    const entry = res?._pf1rbxr;
+    const entry = res?.pf1rbxr;
     if (!entry || entry.operator !== false || entry.types.length < 2) continue;
     const ids = [...(res.typeIds ?? entry.types)];
     res.label = resistLabel(entry, type);
@@ -1284,10 +1290,12 @@ function incomingDefensesFor(dialog, defender) {
  * Percent per damage type for a target: the actor's own PF1 vulnerabilities count +50%, this
  * module's passive Vulnerability / Resistance bonuses and matching Incoming ones add their percent.
  */
-function vulnerabilityPercents(dialog, actor, { excludeNative = false } = {}) {
+function vulnerabilityPercents(dialog, actor, { excludeNative = false, handled = null } = {}) {
   const out = {};
   if (!actor) return out;
-  if (!excludeNative) for (const id of actor._source?.system?.traits?.dv ?? []) out[id] = (out[id] ?? 0) + 50;
+  if (!excludeNative) {
+    for (const id of actor._source?.system?.traits?.dv ?? []) if (!handled?.has(id)) out[id] = (out[id] ?? 0) + 50;
+  }
   for (const [id, pct] of Object.entries(actor.system?.[SCRATCH]?.dv ?? {})) if (pct) out[id] = (out[id] ?? 0) + pct;
   for (const [id, pct] of Object.entries(incomingDefensesFor(dialog, actor)?.dv ?? {})) out[id] = (out[id] ?? 0) + pct;
   return out;
@@ -1367,6 +1375,7 @@ function headlessDamage(actor, options, parts) {
     reference: options.reference,
     isCritical: options.isCritical,
     critMult: options.critMult,
+    material: options.material,
     asNonlethal: options.asNonlethal,
     asWounds: options.asWounds,
   });
@@ -1417,7 +1426,8 @@ function vulnerabilityFootnotes(actionUse) {
   for (const part of action.damage?.parts ?? []) for (const t of part.types ?? []) attackTypes.add(t);
 
   const lines = [];
-  const targets = actionUse.shared?.targets?.length ? actionUse.shared.targets : [...(game.user?.targets ?? [])];
+  const shared = actionUse.shared?.targets; // a Set in PF1 v12
+  const targets = shared?.size || shared?.length ? shared : [...(game.user?.targets ?? [])];
   for (const token of targets) {
     const actor = token.actor;
     if (!actor || actor === actionUse.actor) continue;
@@ -1509,7 +1519,24 @@ Hooks.once("init", () => {
     "WRAPPER"
   );
 
-  // Vulnerability / percentage resistance per damage type (PF1 itself only lists vulnerabilities).
+  // PF1 lets any one listed type bypass DR; this module's "and" DR needs all of them.
+  libWrapper.register(
+    ID,
+    "pf1.applications.ApplyDamage.prototype._isReducedBy",
+    function (wrapped, target, instance, reduction, dr, ...rest) {
+      const entry = reduction?.pf1rbxr;
+      if (!dr || !entry || entry.operator !== false || entry.types.length < 2) {
+        return wrapped(target, instance, reduction, dr, ...rest);
+      }
+      if (!instance.isPhysical) return false;
+      const types = new Set([...(instance.typeIds ?? []), ...(this.materials ?? [])]);
+      if (this.isMagic) types.add("magic");
+      return !entry.types.every((id) => types.has(id));
+    },
+    "MIXED"
+  );
+
+  // Vulnerability / percentage resistance per damage type (PF1 itself only applies the actor's own ones).
   libWrapper.register(
     ID,
     "pf1.applications.ApplyDamage.prototype._refreshTarget",
@@ -1519,7 +1546,9 @@ Hooks.once("init", () => {
       const target = this.targets?.get(targetId);
       if (!target) return result;
 
-      const pcts = vulnerabilityPercents(this, target.actor);
+      // PF1 v12 applies x1.5 itself for the vulnerabilities it lists by id.
+      const handled = new Set((target.dv ?? []).map((v) => v.id).filter(Boolean));
+      const pcts = vulnerabilityPercents(this, target.actor, { handled });
       const listed = Object.keys(pcts).filter((id) => pcts[id]);
       if (!listed.length) return result;
 
