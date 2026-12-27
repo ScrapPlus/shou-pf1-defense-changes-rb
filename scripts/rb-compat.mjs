@@ -160,7 +160,7 @@ function damageTypeChoices({ category, notCategory } = {}) {
 }
 
 // ---- Type names ----
-// The percentage bonus takes any damage type name, not just PF1's registered types. Names from the
+// Energy resistance, immunity and the percentage bonus take any damage type name, not just PF1's registered types. Names from the
 // custom box have no id, so they are compared by name: trimmed, ignoring capitals, whole name only.
 
 /** One spelling per type: the registry id if PF1 knows the id or name, otherwise the lowercased name. */
@@ -225,9 +225,9 @@ function knownCustomTypes(actor) {
   return names;
 }
 
-/** Healing, PF1's types, and custom names in use or already chosen on this item. */
-function percentTypeChoices(item, chosen = []) {
-  const out = { [healingKey()]: "Healing", ...damageTypeChoices() };
+/** Healing (if asked for), PF1's types, and custom names in use or already chosen on this item. */
+function typeChoices(item, chosen = [], { healing = true, ...filter } = {}) {
+  const out = { ...(healing ? { [healingKey()]: "Healing" } : {}), ...damageTypeChoices(filter) };
   const custom = item ? [...knownCustomTypes(item.actor)] : [];
   custom.sort((a, b) => a[1].localeCompare(b[1]));
   for (const [key, name] of custom) out[key] ??= name;
@@ -376,18 +376,20 @@ const BONUSES = [
     sourceKey: "defense-eres",
     kind: "eres",
     label: "Energy Resistance",
-    tooltip: "Resistance to the chosen energy types. Overlapping resistance keeps the highest unless stacking is enabled in settings.",
+    tooltip: "Resistance to the chosen damage types. Type any custom damage name to resist damage with that exact name. Overlapping resistance keeps the highest unless stacking is enabled in settings.",
     inputs: "formula+targets",
-    choices: () => damageTypeChoices({ notCategory: "physical" }),
+    choices: (item, chosen) => typeChoices(item, chosen, { healing: false, notCategory: "physical" }),
+    hasCustom: true,
     changes: (item, key) => xrChanges(item, key, "eres", resistType()),
   },
   {
     sourceKey: "defense-immunity",
     kind: "di",
     label: "Damage Immunity",
-    tooltip: "Immunity to the chosen damage types.",
+    tooltip: "Immunity to the chosen damage types. Type any custom damage name to be immune to damage with that exact name. Damage of several types is only stopped if all of them are covered.",
     inputs: "targets",
-    choices: () => damageTypeChoices(),
+    choices: typeChoices,
+    hasCustom: true,
     changes: (item, key) => xrChanges(item, key, "di", "untyped", "1"),
   },
   {
@@ -397,14 +399,9 @@ const BONUSES = [
     tooltip: "Changes damage taken from the chosen types by a percentage, after immunity, DR and resistance. Positive = vulnerability (blank = 50), negative = resistance (e.g. -50 halves, -90 for 90% resist). Percentages for the same type add together; -100 or lower means no damage. Pick Healing to change hit points healed, or type any custom damage name; only damage with that exact name counts.",
     inputs: "formula+targets",
     amountLabel: "Percent (blank = 50)",
-    choices: percentTypeChoices,
+    choices: typeChoices,
     hasCustom: true,
-    changes: (item, key) => {
-      const formula = flag(item, `${key}-formula`) || "50";
-      return [...typeKeys(flag(item, `${key}-chosen`))].map((id) =>
-        makeChange(item, { target: `${PREFIX}dv.${encodeKey(id)}`, formula })
-      );
-    },
+    changes: (item, key) => xrChanges(item, key, "dv", "untyped", flag(item, `${key}-formula`) || "50"),
   },
 
   {
@@ -444,7 +441,7 @@ function resistTypeName(id) {
   const t = pf1.registry.damageTypes?.get(id) ?? pf1.registry.materials?.get(id);
   if (t) return loc(t.shortName || t.name);
   const cfg = pf1.config.damageResistances?.[id];
-  return cfg ? loc(cfg) : id;
+  return cfg ? loc(cfg) : typeLabel(id);
 }
 
 function resistLabel(entry, type) {
@@ -456,7 +453,9 @@ function resistLabel(entry, type) {
 function xrChanges(item, key, kind, type, fixed) {
   const formula = fixed ?? flag(item, `${key}-formula`);
   if (!formula) return [];
-  return (flag(item, `${key}-chosen`) ?? []).map((id) => makeChange(item, { target: `${PREFIX}${kind}.${id}`, formula, type }));
+  const chosen = flag(item, `${key}-chosen`) ?? [];
+  const ids = kind === "ci" ? chosen : [...typeKeys(chosen)].map(encodeKey);
+  return ids.map((id) => makeChange(item, { target: `${PREFIX}${kind}.${id}`, formula, type }));
 }
 
 function createBonusClass(def) {
@@ -1148,8 +1147,11 @@ onPf1Hook("pf1PrepareDerivedActorData", (actor) => {
   for (const kind of ["di", "ci"]) {
     const trait = actor.system.traits?.[kind];
     if (!trait?.standard) continue;
-    for (const [id, amount] of Object.entries(scratch[kind] ?? {})) {
-      if (amount > 0) trait.standard.add(id);
+    for (const [key, amount] of Object.entries(scratch[kind] ?? {})) {
+      if (!(amount > 0)) continue;
+      const id = kind === "di" ? decodeKey(key) : key;
+      if (kind === "ci" || pf1.registry.damageTypes.get(id)) trait.standard.add(id);
+      else trait.custom?.add(typeLabel(id)); // applied by name, see customImmunities
     }
   }
   // Percent vulnerabilities / resistances are listed as labels ("Slashing +1000%") in the custom
@@ -1165,10 +1167,22 @@ function percentLabel(id, pct) {
   return `${typeLabel(id)} ${pct > 0 ? "+" : ""}${pct}%`;
 }
 
-/** DR / ER entries in PF1's own format, from this module's scratch data. */
+/** Custom-named types (and healing) an actor is immune to, from this module or typed into PF1's own immunities. */
+function customImmunities(actor, incoming = null) {
+  const out = new Set();
+  for (const type of [...(actor?.system?.traits?.di?.custom ?? []), ...(incoming?.di ?? [])]) {
+    const key = typeKey(type);
+    if (key === healingKey() || !pf1.registry.damageTypes.get(key)) out.add(key);
+  }
+  return out;
+}
+
 /** DR / ER entries in PF1's own format ({ amount, operator, types }), from scratch data + extras. */
 function derivedResistances(actor, type, extraValues = null) {
-  const values = { ...(actor?.system?.[SCRATCH]?.[type] ?? {}) };
+  const values = {};
+  for (const [k, amount] of Object.entries(actor?.system?.[SCRATCH]?.[type] ?? {})) {
+    values[type === "eres" ? decodeKey(k) : k] = amount;
+  }
   const stack = stackResistances();
   for (const [k, amount] of Object.entries(extraValues ?? {})) {
     if (!(amount > 0)) continue;
@@ -1332,7 +1346,7 @@ function computeIncomingDefenses(defender, action) {
       const chosen = flag(item, `${Bonus.key}-chosen`) ?? [];
       if (!chosen.length) continue;
       if (def.kind === "di") {
-        for (const id of chosen) out.di.add(id);
+        for (const id of typeKeys(chosen)) out.di.add(id);
         continue;
       }
       rd ??= { ...item.getRollData(), attacker: attacker.getRollData(), defender: defender.getRollData() };
@@ -1343,7 +1357,7 @@ function computeIncomingDefenses(defender, action) {
       }
       const amount = evalFormula(flag(item, `${Bonus.key}-formula`), rd);
       if (!(amount > 0)) continue;
-      const keys = def.kind === "dr" ? [drKey(chosen, flag(item, `${Bonus.key}-operator`))].filter(Boolean) : chosen;
+      const keys = def.kind === "dr" ? [drKey(chosen, flag(item, `${Bonus.key}-operator`))].filter(Boolean) : typeKeys(chosen);
       for (const k of keys) {
         const cur = out[def.kind][k] ?? 0;
         out[def.kind][k] = stack ? cur + amount : Math.max(cur, amount);
@@ -1400,9 +1414,41 @@ function instancePercent(pcts, types) {
 
 const applyPercent = (value, pct) => Math.max(0, Math.floor((value * (100 + pct)) / 100));
 
-/** Percent change to healing an actor receives. */
-function healingPercent(actor, action) {
-  return applyVulnerabilities() ? (vulnerabilityPercents({ options: { action } }, actor)[healingKey()] ?? 0) : 0;
+/** Percent change to healing an actor receives (-100 if immune). */
+function healingPercent(actor, action, dialog = { options: { action } }) {
+  if (customImmunities(actor, incomingDefensesFor(dialog, actor)).has(healingKey())) return -100;
+  return applyVulnerabilities() ? (vulnerabilityPercents(dialog, actor)[healingKey()] ?? 0) : 0;
+}
+
+/**
+ * Immunity and resistance to custom-named types, for parts PF1 Automate Damage has finished with: it
+ * only knows registered types. Changes the parts' values, by the same rules as the apply-damage dialog.
+ */
+function applyCustomDefenses(actor, parts, incoming) {
+  const registered = (key) => !!pf1.registry.damageTypes.get(key);
+  const immune = customImmunities(actor, incoming);
+  const standard = actor.system.traits?.di?.standard ?? new Set();
+  for (const p of parts) {
+    if (p.keys.some((k) => immune.has(k)) && p.keys.every((k) => immune.has(k) || standard.has(k))) p.value = 0;
+  }
+  const extra = injectedActors.has(actor) ? null : incoming?.eres;
+  const entries = withExtraResistances(actor, "er", extra, () => actor.getDefenses()?.er ?? [])
+    .map((e) => ({ left: Number(e.amount) || 0, keys: [...typeKeys(e.types)] }))
+    .filter((e) => e.left > 0 && e.keys.some((k) => !registered(k)))
+    .sort((a, b) => b.left - a.left);
+  const stacks = game.modules.get("shou-pf1-defense-changes")?.api?.stacksER?.() ?? true;
+  for (const e of entries) {
+    for (const p of parts) {
+      if (!(p.value > 0) || (p.resisted && !stacks)) continue;
+      const hit = e.keys.filter((k) => p.keys.includes(k));
+      if (!hit.length || hit.some(registered)) continue; // Automate Damage did it
+      const reduced = Math.min(e.left, p.value);
+      p.value -= reduced;
+      e.left -= reduced;
+      p.resisted = true;
+      if (!e.left) break;
+    }
+  }
 }
 
 // For modules that work out damage themselves (Typed Health over Time). Percentages from this module
@@ -1411,6 +1457,8 @@ function healingPercent(actor, action) {
 Hooks.once("init", () => {
   game.modules.get(ID).api = {
     healingPercent,
+    /** Custom damage names in use: Map of lowercase name to name as typed. */
+    customTypeNames: knownCustomTypes,
     damagePercent: (actor, types, action) =>
       applyVulnerabilities()
         ? instancePercent(vulnerabilityPercents({ options: { action } }, actor, { excludeNative: true }), types)
@@ -1519,9 +1567,9 @@ onPf1Hook("pf1ApplyDamage", (actor, options) => {
 
     if (automateDamageHandles()) {
       // Automate Damage already handled everything except this module's percentages.
-      if (!applyVulnerabilities()) return;
-      const pcts = vulnerabilityPercents({ options: { action: options.action } }, actor, { excludeNative: true });
-      if (!Object.values(pcts).some(Boolean)) return;
+      const dialog = { options: { action: options.action } };
+      const incoming = incomingDefensesFor(dialog, actor);
+      const pcts = applyVulnerabilities() ? vulnerabilityPercents(dialog, actor, { excludeNative: true }) : {};
       const before = options.value;
       if (options.pf1adParts) {
         // Same types are one instance, as in the dialog, so rounding matches.
@@ -1530,13 +1578,17 @@ onPf1Hook("pf1ApplyDamage", (actor, options) => {
           const key = [...typeKeys(p.types)].sort().join("|");
           const same = merged.get(key);
           if (same) same.value += p.value;
-          else merged.set(key, { ...p });
+          else merged.set(key, { ...p, keys: [...typeKeys(p.types)] });
         }
+        applyCustomDefenses(actor, [...merged.values()], incoming);
         options.value = [...merged.values()].reduce((sum, p) => sum + applyPercent(p.value, instancePercent(pcts, p.types)), 0);
       } else {
         const total = parts.reduce((sum, p) => sum + p.value, 0);
         if (!total) return;
-        const weighted = parts.reduce((sum, p) => sum + p.value * instancePercent(pcts, p.types), 0) / total;
+        const immune = customImmunities(actor, incoming);
+        const percent = (p) =>
+          p.types && [...typeKeys(p.types)].length && [...typeKeys(p.types)].every((k) => immune.has(k)) ? -100 : instancePercent(pcts, p.types);
+        const weighted = parts.reduce((sum, p) => sum + p.value * percent(p), 0) / total;
         options.value = applyPercent(before, weighted);
       }
       if (options.value !== before) console.debug(`${ID} | ${actor.name} (Automate Damage): ${before} -> ${options.value}`);
@@ -1617,12 +1669,75 @@ onPf1Hook("pf1CreateActionUse", (actionUse) => {
 Hooks.once("init", () => {
   if (!globalThis.libWrapper) return;
 
+  libWrapper.register(
+    ID,
+    "pf1.applications.ApplyDamage.prototype._prepareInstances",
+    function (wrapped, ...args) {
+      const instances = this.options.instances ?? [];
+      // PF1 opens this window from the half button with the full amounts: it takes the instances over the value.
+      const ratio = Number(this.options.element?.dataset?.ratio);
+      if (ratio > 0 && ratio !== 1 && instances.length && this.options.value > 0) {
+        scaleParts(instances.map((i) => ({ value: i.value })), this.options.value).forEach((p, i) => {
+          instances[i].value = p.value;
+        });
+      }
+      // One spelling per type name, so that PF1's own comparisons work for custom names.
+      for (const i of instances) i.types = typeKeys(i.types);
+      return wrapped(...args);
+    },
+    "WRAPPER"
+  );
+
+  // The window's own multiplier is already in the amounts it applies; PF1 would apply it again.
+  libWrapper.register(
+    ID,
+    "pf1.applications.ApplyDamage.prototype._getTargetDamageOptions",
+    function (wrapped, ...args) {
+      const options = wrapped(...args);
+      options.ratio = 1;
+      return options;
+    },
+    "WRAPPER"
+  );
+
   // Immunities / vulnerabilities from Incoming items, present only while the dialog builds targets.
   libWrapper.register(
     ID,
     "pf1.applications.ApplyDamage.prototype._prepareTargets",
     function (wrapped, ...args) {
       const added = [];
+      const removed = [];
+      const hidden = [];
+      const isCustom = (id) => !pf1.registry.damageTypes.get(id);
+      const customIds = new Set([...this.damageIds].filter(isCustom));
+      for (const actor of customIds.size ? (this.options?.targets ?? []) : []) {
+        // PF1 only checks immunities it lists by id, against the ids it knows.
+        const di = actor.system?.traits?.di;
+        for (const name of [...(di?.custom ?? [])]) {
+          const id = typeKey(name);
+          if (!customIds.has(id) || !di.standard) continue;
+          di.custom.delete(name);
+          removed.push([di.custom, name]);
+          if (!di.standard.has(id)) {
+            di.standard.add(id);
+            added.push([di.standard, id]);
+          }
+        }
+        // PF1 skips energy resistance when no damage has an energy type.
+        const er = actor.getDefenses()?.er ?? [];
+        const extra = Object.keys(incomingDefensesFor(this, actor)?.eres ?? {});
+        const resisted = typeKeys([...er.flatMap((e) => [...(e.types ?? [])]), ...extra]);
+        if (!hidden.length && [...customIds].some((id) => resisted.has(id))) {
+          const instance = this.instances.find((i) => [...i.types].some((t) => customIds.has(t)));
+          Object.defineProperty(instance, "standard", {
+            value: new Set([...instance.standard, { category: "energy", isEnergy: true, isPhysical: false }]),
+            configurable: true,
+            enumerable: false,
+          });
+          hidden.push(instance);
+        }
+      }
+      for (const id of customIds) this.conditionalImmunities.add(id);
       for (const actor of this.options?.targets ?? []) {
         const incoming = incomingDefensesFor(this, actor);
         if (!incoming) continue;
@@ -1654,17 +1769,31 @@ Hooks.once("init", () => {
         return wrapped(...args);
       } finally {
         for (const [set, id] of added) set.delete(id);
+        for (const [set, name] of removed) set.add(name);
+        for (const instance of hidden) delete instance.standard;
+        for (const instance of customIds.size ? this.instances : []) {
+          instance.label = pf1.utils.i18n.join([...instance.types].map(typeLabel), "u", true);
+        }
+        for (const target of customIds.size ? (this.targets ?? []) : []) {
+          for (const i of target.di) if (customIds.has(i.id)) i.label = typeLabel(i.id);
+        }
       }
     },
     "WRAPPER"
   );
 
-  // PF1 lets any one listed type bypass DR; this module's "and" DR needs all of them.
+  // PF1 lets any one listed type bypass DR; this module's "and" DR needs all of them. Its energy
+  // resistance only looks at energy types, so check custom names here.
   libWrapper.register(
     ID,
     "pf1.applications.ApplyDamage.prototype._isReducedBy",
     function (wrapped, target, instance, reduction, dr, ...rest) {
       const entry = reduction?.pf1rbxr;
+      if (!dr && !instance.isEnergy) {
+        for (const id of typeKeys(reduction?.typeIds)) {
+          if (!pf1.registry.damageTypes.get(id) && instance.typeIds.has(id)) return true;
+        }
+      }
       if (!dr || !entry || entry.operator !== false || entry.types.length < 2) {
         return wrapped(target, instance, reduction, dr, ...rest);
       }
@@ -1682,13 +1811,12 @@ Hooks.once("init", () => {
     "pf1.applications.ApplyDamage.prototype._refreshTarget",
     function (wrapped, targetId, ...rest) {
       const result = wrapped(targetId, ...rest);
-      if (!applyVulnerabilities()) return result;
       const target = this.targets?.get(targetId);
-      if (!target) return result;
+      if (!target || (!this.isHealing && !applyVulnerabilities())) return result;
 
       // PF1 v12 applies x1.5 itself for the vulnerabilities it lists by id.
       if (this.isHealing) {
-        const pct = vulnerabilityPercents(this, target.actor)[healingKey()] ?? 0;
+        const pct = healingPercent(target.actor, null, this);
         if (!pct) return result;
         // Round once, on the running total.
         let raw = 0;

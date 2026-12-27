@@ -24,13 +24,13 @@ Add these from the Roll Bonuses picker on an item's Advanced tab.
 |---|---|---|
 | Defense Bonus | formula, bonus type, targets | Typed bonus to AC (normal, armor, shield, natural, touch, flat-footed), CMD, flat-footed CMD, all saves, Fortitude, Reflex, Will or spell resistance |
 | Damage Reduction | amount, bypass types, Or / And | One DR entry. With several bypass types, **Or** means any one bypasses it (DR/cold iron or good); **And** needs all of them (DR/silver and evil) |
-| Energy Resistance | amount, energy types | Resistance to each chosen type |
-| Damage Immunity | damage types | Immunity to each chosen type |
+| Energy Resistance | amount, damage types | Resistance to each chosen type, or to any custom damage name you type |
+| Damage Immunity | damage types | Immunity to each chosen type, or to any custom damage name you type. Damage with several types is only stopped if all of them are covered. **Healing** means no healing |
 | Damage Vulnerability / Resistance (%) | percent, damage types | Changes damage taken from those types by a percentage. Positive is vulnerability (blank = 50), negative is resistance (-50 halves). Percentages for the same type add up; -100 or lower means no damage. Pick **Healing** to change the hit points healed (-50 is half healing, 100 is double), or type any custom damage name, such as sacred |
 | Condition Immunity | conditions | Immunity to each chosen condition |
 
 - Bonuses are applied as real PF1 Changes, so they show in sheet tooltips with the item as the source, and typed bonuses stack the usual way.
-- Custom names in the percentage bonus match only damage with that same name in its custom damage type box. Capitals don't matter; the icon and other custom names never count. Names already used in the world are listed to pick from.
+- Custom names match only damage with that same name in its custom damage type box. Capitals don't matter; the icon and other custom names never count. Names already used in the world are listed to pick from.
 - Healing covers hit points healed through chat card buttons, the apply window, inline rolls and health-over-time modules, not resting or typing into the HP box.
 - Option lists are read from PF1's registries, so custom damage types, materials and conditions are included.
 - **Always on or conditional:** with no Roll Bonuses conditional targets on the item, the bonuses apply while the item is active (equipped, buff on, feat enabled). With conditional targets, they apply when those are met, using the item's any / all toggle.
