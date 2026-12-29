@@ -1399,6 +1399,11 @@ function vulnerabilityPercents(dialog, actor, { excludeNative = false, handled =
     if (!id || handled?.has(id) || (excludeNative && pf1.registry.damageTypes.get(id))) continue;
     out[id] = (out[id] ?? 0) + 50;
   }
+  // Custom names from Defense Changes: PF1 has no vulnerability for those itself.
+  for (const name of game.modules.get("shou-pf1-defense-changes")?.api?.customVulnerabilities?.(actor) ?? []) {
+    const id = typeKey(name);
+    out[id] = (out[id] ?? 0) + 50;
+  }
   for (const source of [passivePercents(actor), incomingDefensesFor(dialog, actor)?.dv ?? {}]) {
     for (const [id, pct] of Object.entries(source)) out[id] = (out[id] ?? 0) + pct;
   }
@@ -1855,6 +1860,12 @@ Hooks.once("init", () => {
         target.reduction.total -= delta;
       }
       for (const v of target.dv ?? []) {
+        const custom = v.id || v._pf1rbxrLabeled ? 0 : pcts[typeKey(v.label ?? "")];
+        if (custom) {
+          // A custom name PF1 only lists as a note, but which was applied above.
+          Object.assign(v, { active: true, disabled: true, label: `${v.label} (${custom > 0 ? "+" : ""}${custom}%)`, _pf1rbxrLabeled: true });
+          continue;
+        }
         const pct = pcts[v.id];
         if (!v.id || !pct || v._pf1rbxrLabeled) continue;
         v.label = `${v.label} (${pct > 0 ? "+" : ""}${pct}%)`;
