@@ -265,7 +265,11 @@ function conditionChoices() {
 // ---- Settings ----
 
 const SETTING_STACK = "stackResistances";
-const stackResistances = () => {
+/** Do separate DR ("dr") or energy resistances ("eres") of the same type add up? Shou PF1 Defense Changes decides if it is on. */
+const stackResistances = (kind) => {
+  const api = game.modules.get("shou-pf1-defense-changes")?.api;
+  const shared = kind === "dr" ? api?.stacksDR : api?.stacksER;
+  if (shared) return shared();
   try {
     return !!game.settings.get(ID, SETTING_STACK);
   } catch {
@@ -328,7 +332,7 @@ Hooks.once("init", () => {
 
   game.settings.register(ID, SETTING_STACK, {
     name: "Stack DR and energy resistance",
-    hint: "When on, DR and energy resistance from different sources add together. When off, only the highest value of each type applies (the core rule).",
+    hint: "When on, DR and energy resistance from different sources add together. When off, only the highest value of each type applies (the core rule). While Shou PF1 Defense Changes is on, its own stacking settings are used instead of this one.",
     scope: "world",
     config: true,
     type: Boolean,
@@ -369,7 +373,7 @@ const BONUSES = [
       const formula = flag(item, `${key}-formula`);
       const k = drKey(flag(item, `${key}-chosen`) ?? [], flag(item, `${key}-operator`));
       if (!formula || !k) return [];
-      return [makeChange(item, { target: `${PREFIX}dr.${k}`, formula, type: resistType() })];
+      return [makeChange(item, { target: `${PREFIX}dr.${k}`, formula, type: resistType("dr") })];
     },
   },
   {
@@ -380,7 +384,7 @@ const BONUSES = [
     inputs: "formula+targets",
     choices: (item, chosen) => typeChoices(item, chosen, { healing: false, notCategory: "physical" }),
     hasCustom: true,
-    changes: (item, key) => xrChanges(item, key, "eres", resistType()),
+    changes: (item, key) => xrChanges(item, key, "eres", resistType("eres")),
   },
   {
     sourceKey: "defense-immunity",
@@ -416,8 +420,8 @@ const BONUSES = [
 ];
 
 /** Enhancement-typed changes don't stack in PF1 (highest wins); untyped ones add together. */
-function resistType() {
-  return stackResistances() ? "untyped" : "enh";
+function resistType(kind) {
+  return stackResistances(kind) ? "untyped" : "enh";
 }
 
 // Combined DR is stored under one key: "<or|and>~typeA~typeB..." (single types stay plain ids).
@@ -1183,7 +1187,7 @@ function derivedResistances(actor, type, extraValues = null) {
   for (const [k, amount] of Object.entries(actor?.system?.[SCRATCH]?.[type] ?? {})) {
     values[type === "eres" ? decodeKey(k) : k] = amount;
   }
-  const stack = stackResistances();
+  const stack = stackResistances(type);
   for (const [k, amount] of Object.entries(extraValues ?? {})) {
     if (!(amount > 0)) continue;
     values[k] = stack ? (values[k] ?? 0) + amount : Math.max(values[k] ?? 0, amount);
@@ -1217,7 +1221,13 @@ const toPf1Entry = (entry) => ({
 function addDerived(actor, kind, list) {
   if (!actor || injectedActors.has(actor)) return list;
   const entries = derivedResistances(actor, kind, tempExtras.get(actor)?.[kind]).map(toPf1Entry);
-  return entries.length ? [...(Array.isArray(list) ? list : []), ...entries] : list;
+  if (!entries.length) return list;
+  const full = [...(Array.isArray(list) ? list : []), ...entries];
+  // Keep the hidden links to the actor, which Shou PF1 Defense Changes also puts on these lists.
+  for (const link of Object.getOwnPropertySymbols(list ?? {})) {
+    if (Array.isArray(list) && link !== TRAIT_ACTOR) Object.defineProperty(full, link, { value: list[link], configurable: true });
+  }
+  return full;
 }
 
 /** Run fn while `extraValues` count as part of actor's `type` resistances. */
@@ -1334,7 +1344,6 @@ function computeIncomingDefenses(defender, action) {
   const attacker = action?.actor;
   if (!attacker || !incomingKey() || attacker === defender) return out;
   const items = defender.itemFlags?.boolean?.[incomingKey()]?.sources ?? [];
-  const stack = stackResistances();
 
   for (const item of items) {
     const kinds = registered.filter((r) => ["dr", "eres", "di", "dv"].includes(r.def.kind) && item.hasItemBooleanFlag(r.Bonus.key));
@@ -1360,7 +1369,7 @@ function computeIncomingDefenses(defender, action) {
       const keys = def.kind === "dr" ? [drKey(chosen, flag(item, `${Bonus.key}-operator`))].filter(Boolean) : typeKeys(chosen);
       for (const k of keys) {
         const cur = out[def.kind][k] ?? 0;
-        out[def.kind][k] = stack ? cur + amount : Math.max(cur, amount);
+        out[def.kind][k] = stackResistances(def.kind) ? cur + amount : Math.max(cur, amount);
       }
     }
   }
